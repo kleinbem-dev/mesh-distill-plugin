@@ -66,7 +66,76 @@ try:
             except (OSError, ValueError):
                 pass
 except ImportError:
-    pass
+    if sys.platform == "win32":
+        import ctypes
+
+        class _JobBasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JobExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JobBasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        _k32.CreateJobObjectW.restype = ctypes.c_void_p
+        _k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        _k32.SetInformationJobObject.restype = ctypes.c_int
+        _k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        _k32.AssignProcessToJobObject.restype = ctypes.c_int
+        _k32.GetCurrentProcess.argtypes = []
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _hjob = _k32.CreateJobObjectW(None, None)
+        _info = _JobExtendedLimit()
+        _info.BasicLimitInformation.LimitFlags = 0x00000100
+        _info.ProcessMemoryLimit = 256 * 1024 * 1024
+        if (
+            not _hjob
+            or not _k32.SetInformationJobObject(
+                _hjob, 9, ctypes.byref(_info), ctypes.sizeof(_info)
+            )
+            or not _k32.AssignProcessToJobObject(_hjob, _k32.GetCurrentProcess())
+        ):
+            raise RuntimeError(
+                f"failed to enforce Windows job memory limit: {ctypes.get_last_error()}"
+            )
+        del ctypes, _JobBasicLimit, _IoCounters, _JobExtendedLimit, _k32, _hjob, _info
+        for _mod in [
+            m for m in list(sys.modules) if m == "_ctypes" or m == "ctypes" or m.startswith("ctypes.")
+        ]:
+            sys.modules.pop(_mod, None)
+        del _mod
 
 FORBIDDEN_NAMES = {
     "__builtins__","__import__","__loader__","__spec__","breakpoint",
@@ -435,8 +504,10 @@ fn run_piped_with_timeout(
                 if let Some(t) = stdin_thr {
                     let _ = t.join();
                 }
-                let _ = out_thr.join();
-                let _ = err_thr.join();
+                // Do not join stdout/stderr reader threads on timeout: a forked
+                // grandchild holding the pipe open would block `read_to_end`.
+                drop(out_thr);
+                drop(err_thr);
                 return Err("execution timed out".to_string());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
@@ -453,27 +524,51 @@ fn run_piped_with_timeout(
     })
 }
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn probe_verified_binary(
+    candidate: &std::path::Path,
+    probe_arg: &str,
+    expected_prefix: Option<&str>,
+) -> bool {
+    let Ok(child) = Command::new(candidate)
+        .arg(probe_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let Ok(out) = run_piped_with_timeout(child, Vec::new(), PROBE_TIMEOUT) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    if let Some(prefix) = expected_prefix {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return stdout.trim_start().starts_with(prefix) || stderr.trim_start().starts_with(prefix);
+    }
+    true
+}
+
 fn resolve_verified_binary(
     candidates: &[&str],
     probe_arg: &str,
+    expected_prefix: Option<&str>,
     search_path: Option<&std::ffi::OsStr>,
 ) -> PathBuf {
     if let Some(path_os) = search_path {
+        let dirs: Vec<PathBuf> = std::env::split_paths(path_os).collect();
         let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
-        for dir in std::env::split_paths(path_os) {
-            for base in candidates {
+        for base in candidates {
+            for dir in &dirs {
                 for ext in exts {
                     let full = dir.join(format!("{base}{ext}"));
-                    if full.is_file()
-                        && Command::new(&full)
-                            .arg(probe_arg)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success())
-                    {
-                        return full;
+                    if full.is_file() && probe_verified_binary(&full, probe_arg, expected_prefix) {
+                        return std::path::absolute(&full).unwrap_or(full);
                     }
                 }
             }
@@ -484,16 +579,16 @@ fn resolve_verified_binary(
 
 static JQ_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
     let path_os = std::env::var_os("PATH");
-    resolve_verified_binary(&["jq"], "--version", path_os.as_deref())
+    resolve_verified_binary(&["jq"], "--version", None, path_os.as_deref())
 });
 static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
-    let candidates: &[&str] = if cfg!(windows) {
-        &["python", "python3"]
-    } else {
-        &["python3", "python"]
-    };
     let path_os = std::env::var_os("PATH");
-    resolve_verified_binary(candidates, "--version", path_os.as_deref())
+    resolve_verified_binary(
+        &["python3", "python"],
+        "--version",
+        Some("Python 3."),
+        path_os.as_deref(),
+    )
 });
 
 fn apply_sandbox_env(cmd: &mut Command) {
@@ -876,7 +971,81 @@ mod tests {
         std::fs::create_dir_all(dir_collision.join("jq")).expect("create dir collision");
         let real_parent = JQ_BIN.parent().expect("jq parent").to_path_buf();
         let joined = std::env::join_paths([dir_collision, real_parent]).expect("join_paths");
-        let resolved = resolve_verified_binary(&["jq"], "--version", Some(&joined));
+        let resolved = resolve_verified_binary(&["jq"], "--version", None, Some(&joined));
         assert!(resolved.is_file(), "resolved={}", resolved.display());
+        assert!(resolved.is_absolute(), "resolved={}", resolved.display());
+
+        // Relative PATH entries must resolve to an absolute path so `.current_dir(...)` works.
+        let rel_probe = resolve_verified_binary(
+            &["python3", "python"],
+            "--version",
+            Some("Python 3."),
+            Some(std::ffi::OsStr::new(".")),
+        );
+        if rel_probe.is_file() {
+            assert!(rel_probe.is_absolute());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolver_prefers_python3_over_earlier_python2_and_times_out_hung_probes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let early_py2_dir = dir.path().join("early_py2");
+        let hung_dir = dir.path().join("hung_dir");
+        std::fs::create_dir_all(&early_py2_dir).expect("early_py2");
+        std::fs::create_dir_all(&hung_dir).expect("hung_dir");
+
+        let fake_py2 = early_py2_dir.join("python");
+        std::fs::write(&fake_py2, "#!/bin/sh\necho 'Python 2.7.18' >&2\nexit 0\n")
+            .expect("write fake py2");
+        std::fs::set_permissions(&fake_py2, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake py2");
+
+        let hung_py3 = hung_dir.join("python3");
+        std::fs::write(&hung_py3, "#!/bin/sh\nsleep 30\n").expect("write hung py3");
+        std::fs::set_permissions(&hung_py3, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hung py3");
+
+        let real_py_parent = PYTHON_BIN.parent().expect("python parent").to_path_buf();
+        let joined =
+            std::env::join_paths([early_py2_dir, hung_dir, real_py_parent]).expect("join_paths");
+        let started = Instant::now();
+        let resolved = resolve_verified_binary(
+            &["python3", "python"],
+            "--version",
+            Some("Python 3."),
+            Some(&joined),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "hung probe with forked child must time out promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_ne!(resolved, fake_py2);
+        assert_ne!(resolved, hung_py3);
+        assert!(resolved.is_absolute());
+        assert!(resolved.is_file());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn python_sandbox_enforces_256_mib_memory_cap() {
+        let cases = vec![ExecCase {
+            input: Some(serde_json::json!(1)),
+            setup_sql: None,
+            expected: serde_json::json!(1),
+        }];
+        let err = run_python_cases(
+            "def solve(data):\n    buf = bytearray(320 * 1024 * 1024)\n    return len(buf)\n",
+            &cases,
+        )
+        .expect_err("allocation above 256 MiB cap must fail");
+        assert!(
+            err.0.contains("MemoryError"),
+            "expected MemoryError, got: {err:?}"
+        );
     }
 }

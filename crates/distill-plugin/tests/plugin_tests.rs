@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use distill_core::{JobPhase, JobSpec, JobStore};
-use mesh_distill::cli::PluginArgs;
+use mesh_distill::cli::{DEFAULT_WORKER_PYTHON, PluginArgs};
 use mesh_distill::eval_client::{
     EvalClientError, GradeEndpointOptions, evaluate_endpoint, write_eval_report,
 };
@@ -28,34 +28,62 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
-    let candidates: &[&str] = if cfg!(windows) {
-        &["python", "python3"]
-    } else {
-        &["python3", "python"]
+fn probe_python3(candidate: &Path) -> bool {
+    let Ok(mut child) = std::process::Command::new(candidate)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
     };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return false,
+        }
+    };
+    if !status.success() {
+        return false;
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = stdout.read_to_string(&mut out);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        use std::io::Read;
+        let _ = stderr.read_to_string(&mut out);
+    }
+    out.lines()
+        .any(|line| line.trim_start().starts_with("Python 3."))
+}
+
+static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
+    let candidates: &[&str] = &["python3", "python"];
     if let Some(path_os) = std::env::var_os("PATH") {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path_os).collect();
         let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
-        for dir in std::env::split_paths(&path_os) {
-            for base in candidates {
+        for base in candidates {
+            for dir in &dirs {
                 for ext in exts {
                     let full = dir.join(format!("{base}{ext}"));
-                    if full.is_file()
-                        && std::process::Command::new(&full)
-                            .arg("--version")
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success())
-                    {
-                        return full;
+                    if full.is_file() && probe_python3(&full) {
+                        return std::path::absolute(&full).unwrap_or(full);
                     }
                 }
             }
         }
     }
-    PathBuf::from(candidates[0])
+    PathBuf::from(DEFAULT_WORKER_PYTHON)
 });
 
 #[test]
@@ -93,6 +121,18 @@ fn manifest_declares_model_trainer_observation_status_and_operations() {
             .settings
             .iter()
             .any(|s| s.key == "preempt_on_inference")
+    );
+    let worker_py_setting = schema
+        .settings
+        .iter()
+        .find(|s| s.key == "worker_python")
+        .expect("worker_python setting");
+    assert_eq!(
+        worker_py_setting
+            .default_json
+            .as_deref()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
+        Some(json!(DEFAULT_WORKER_PYTHON))
     );
     for op in [
         "status",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import tempfile
 import unittest
 from collections import Counter
@@ -1161,6 +1162,41 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_tasks(bad_rx)
 
+            bad_str_rx = Path(tmp) / "bad_str_rx.jsonl"
+            bad_str_rx.write_text(
+                json.dumps(
+                    {
+                        "id": "c-bad-str",
+                        "split": "control",
+                        "prompt": "Hi",
+                        "answer_any": "(",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "answer_any must be a list"):
+                load_tasks(bad_str_rx)
+
+            if sys.platform in ("linux", "win32"):
+                py_tasks = load_tasks(EXEC_TASKS_PATH)
+                py_task = next(t for t in py_tasks if t.get("exec_kind") == "python")
+                oom_graded = grade_exec_response(
+                    py_task,
+                    json.dumps(
+                        {
+                            "kind": "python",
+                            "solution": "def solve(data):\n    return len(bytearray(320 * 1024 * 1024))\n",
+                            "why": "memory cap check",
+                        }
+                    ),
+                )
+                self.assertFalse(oom_graded["strict_pass"])
+                self.assertTrue(
+                    any("MemoryError" in r for r in oom_graded["reasons"]),
+                    oom_graded["reasons"],
+                )
+
         with tempfile.TemporaryDirectory() as tmp:
             train_f = Path(tmp) / "train.jsonl"
             train_f.write_text(
@@ -1195,7 +1231,6 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
     ) -> None:
         import importlib.util
         import io
-        import sys
         from unittest import mock
 
         from mesh_moa_distill import fuse_and_export, train_dpo, train_lora

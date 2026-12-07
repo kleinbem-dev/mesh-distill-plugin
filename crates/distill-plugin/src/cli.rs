@@ -21,6 +21,9 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+/// Default Python interpreter name for isolated GPU worker subprocesses.
+pub const DEFAULT_WORKER_PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 /// Shared daemon/plugin configuration options.
 #[derive(Debug, Clone, Args)]
 pub struct PluginArgs {
@@ -34,23 +37,11 @@ pub struct PluginArgs {
     pub jobs_dir: PathBuf,
 
     /// Python interpreter used for isolated `QLoRA`/DPO GPU worker subprocesses.
-    #[cfg_attr(
-        windows,
-        arg(
-            long,
-            global = true,
-            env = "MESH_DISTILL_WORKER_PYTHON",
-            default_value = "python"
-        )
-    )]
-    #[cfg_attr(
-        not(windows),
-        arg(
-            long,
-            global = true,
-            env = "MESH_DISTILL_WORKER_PYTHON",
-            default_value = "python3"
-        )
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_WORKER_PYTHON",
+        default_value = DEFAULT_WORKER_PYTHON
     )]
     pub worker_python: PathBuf,
 
@@ -227,7 +218,7 @@ pub enum Command {
     StageHf {
         /// Staging target (`dataset` or `model`).
         #[command(subcommand)]
-        target: StageHfCmd,
+        target: Box<StageHfCmd>,
     },
 
     /// Manage durable restart-safe `#1923` training jobs (`plan`, `run`, `status`, `list`, `cancel`).

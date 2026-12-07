@@ -124,7 +124,76 @@ try:
             except (OSError, ValueError):
                 pass
 except ImportError:
-    pass
+    if sys.platform == "win32":
+        import ctypes
+
+        class _JobBasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JobExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JobBasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        _k32.CreateJobObjectW.restype = ctypes.c_void_p
+        _k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        _k32.SetInformationJobObject.restype = ctypes.c_int
+        _k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        _k32.AssignProcessToJobObject.restype = ctypes.c_int
+        _k32.GetCurrentProcess.argtypes = []
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _hjob = _k32.CreateJobObjectW(None, None)
+        _info = _JobExtendedLimit()
+        _info.BasicLimitInformation.LimitFlags = 0x00000100
+        _info.ProcessMemoryLimit = 256 * 1024 * 1024
+        if (
+            not _hjob
+            or not _k32.SetInformationJobObject(
+                _hjob, 9, ctypes.byref(_info), ctypes.sizeof(_info)
+            )
+            or not _k32.AssignProcessToJobObject(_hjob, _k32.GetCurrentProcess())
+        ):
+            raise RuntimeError(
+                f"failed to enforce Windows job memory limit: {ctypes.get_last_error()}"
+            )
+        del ctypes, _JobBasicLimit, _IoCounters, _JobExtendedLimit, _k32, _hjob, _info
+        for _mod in [
+            m for m in list(sys.modules) if m == "_ctypes" or m == "ctypes" or m.startswith("ctypes.")
+        ]:
+            sys.modules.pop(_mod, None)
+        del _mod
 
 FORBIDDEN_NAMES = {
     "__builtins__","__import__","__loader__","__spec__","breakpoint",

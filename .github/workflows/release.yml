@@ -72,7 +72,7 @@ jobs:
           stable="mesh-distill-${TARGET_TRIPLE}"
           versioned="mesh-distill-${version}-${TARGET_TRIPLE}"
           root="${stable}/mesh-distill"
-          mkdir -p "$root/workers/cuda-qlora"
+          mkdir -p "$root/workers/cuda-qlora" "$root/benchmarks/gate0/src"
           cp target/release/mesh-distill "$root/mesh-distill"
           ./target/release/mesh-distill manifest > "$root/plugin-manifest.json"
           if [ "$RUNNER_OS_NAME" = "macOS" ]; then
@@ -81,6 +81,8 @@ jobs:
           fi
           cp plugin.toml "$root/plugin.toml"
           cp workers/cuda-qlora/worker.py "$root/workers/cuda-qlora/worker.py"
+          cp -R benchmarks/gate0/src/mesh_moa_distill "$root/benchmarks/gate0/src/"
+          find "$root/benchmarks/gate0/src" -name "__pycache__" -type d -exec rm -rf {} +
           cp README.md "$root/README.md"
           cp LICENSE "$root/LICENSE"
           tar czf "${stable}.tar.gz" -C "$stable" mesh-distill
@@ -91,6 +93,7 @@ jobs:
           tar xzf "${stable}.tar.gz" -C smoke-extract
           test -f smoke-extract/mesh-distill/plugin-manifest.json
           test -f smoke-extract/mesh-distill/workers/cuda-qlora/worker.py
+          test -f smoke-extract/mesh-distill/benchmarks/gate0/src/mesh_moa_distill/__init__.py
           ./smoke-extract/mesh-distill/mesh-distill --help
 
       - name: Package and smoke-test Windows plugin archive
@@ -103,11 +106,13 @@ jobs:
           $stable = "mesh-distill-$env:TARGET_TRIPLE"
           $versioned = "mesh-distill-$version-$env:TARGET_TRIPLE"
           $root = "$stable\mesh-distill"
-          New-Item -ItemType Directory -Force -Path "$root\workers\cuda-qlora" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$root\workers\cuda-qlora", "$root\benchmarks\gate0\src" | Out-Null
           Copy-Item target\release\mesh-distill.exe "$root\mesh-distill.exe"
           .\target\release\mesh-distill.exe manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
           Copy-Item plugin.toml "$root\plugin.toml"
           Copy-Item workers\cuda-qlora\worker.py "$root\workers\cuda-qlora\worker.py"
+          Copy-Item -Recurse benchmarks\gate0\src\mesh_moa_distill "$root\benchmarks\gate0\src\mesh_moa_distill"
+          Get-ChildItem -Path "$root\benchmarks\gate0\src" -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
           Copy-Item README.md "$root\README.md"
           Copy-Item LICENSE "$root\LICENSE"
           Compress-Archive -Path "$root" -DestinationPath "$stable.zip" -Force
@@ -118,6 +123,7 @@ jobs:
           Expand-Archive -Path "$stable.zip" -DestinationPath "smoke-extract" -Force
           if (-not (Test-Path "smoke-extract\mesh-distill\plugin-manifest.json")) { throw "missing plugin-manifest.json" }
           if (-not (Test-Path "smoke-extract\mesh-distill\workers\cuda-qlora\worker.py")) { throw "missing worker.py" }
+          if (-not (Test-Path "smoke-extract\mesh-distill\benchmarks\gate0\src\mesh_moa_distill\__init__.py")) { throw "missing mesh_moa_distill" }
           .\smoke-extract\mesh-distill\mesh-distill.exe --help
 
       - name: Upload artifact

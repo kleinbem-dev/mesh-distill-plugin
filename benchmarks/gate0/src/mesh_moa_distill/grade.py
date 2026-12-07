@@ -244,14 +244,21 @@ def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any
             seen_ids.add(raw_id)
             for field in regex_fields:
                 raw_pats = task.get(field)
-                if isinstance(raw_pats, list):
-                    for pat in cast(list[object], raw_pats):
-                        try:
-                            re.compile(str(pat), re.IGNORECASE)
-                        except re.error as exc:
-                            raise ValueError(
-                                f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
-                            ) from exc
+                if raw_pats is None:
+                    continue
+                if not isinstance(raw_pats, list):
+                    raise ValueError(f"{path}:{line_no}: {field} must be a list of regex strings")
+                for pat in cast(list[object], raw_pats):
+                    if not isinstance(pat, str):
+                        raise ValueError(
+                            f"{path}:{line_no}: {field} entries must be strings, got {pat!r}"
+                        )
+                    try:
+                        re.compile(pat, re.IGNORECASE)
+                    except re.error as exc:
+                        raise ValueError(
+                            f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
+                        ) from exc
             if splits is None or task["split"] in splits:
                 tasks.append(task)
     return tasks
