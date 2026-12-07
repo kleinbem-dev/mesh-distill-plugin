@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: kleinbem/actions/.github/workflows/zizmor.yaml@d5aec5d8fbed30867e0b2c1d781992844240ee1e # v1.10.0
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint workflows
+        uses: kleinbem/actions/actionlint@d5aec5d8fbed30867e0b2c1d781992844240ee1e # v1.10.0
+      - uses: kleinbem/actions/nix-setup@d5aec5d8fbed30867e0b2c1d781992844240ee1e # v1.10.0
+      - name: Flake check
+        run: nix flake check
+      - name: Check unused dependencies
+        run: nix shell nixpkgs#cargo-machete --command cargo-machete
+      - name: Preflight and Clippy
+        run: nix develop --command cargo xtask preflight
+      - name: Workspace tests and rustdoc
+        run: |
+          nix develop --command cargo test --workspace --locked
+          RUSTDOCFLAGS="-D warnings" nix develop --command cargo doc --no-deps --workspace
+      - name: Gate 0 SQLite suite and Python worker checks
+        run: |
+          nix develop --command cargo run -p distill-plugin -- verify-suite --tasks benchmarks/gate0/prompts/fleet_sql_tasks.jsonl
+          nix develop --command ruff check workers benchmarks/gate0/src benchmarks/gate0/tests
+          nix develop --command ruff format --check workers benchmarks/gate0/src benchmarks/gate0/tests
+          nix develop --command env PYTHONPATH=benchmarks/gate0/src python3 -m unittest discover -s benchmarks/gate0/tests -v
