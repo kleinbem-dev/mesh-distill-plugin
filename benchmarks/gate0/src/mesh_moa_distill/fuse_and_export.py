@@ -30,7 +30,7 @@ def hash_directory(root: Path) -> dict[str, str]:
         return {}
     digests: dict[str, str] = {}
     for item in sorted(root.rglob("*")):
-        if item.is_file():
+        if not item.is_symlink() and item.is_file():
             digests[str(item.relative_to(root))] = sha256_file(item)
     return digests
 
@@ -119,7 +119,7 @@ def fuse_lora_to_safetensors(
     merged = peft_model.merge_and_unload()
 
     fused_dir.mkdir(parents=True, exist_ok=True)
-    merged.save_pretrained(str(fused_dir), safe_serialization=True)
+    merged.save_pretrained(str(fused_dir), safe_serialization=True, max_shard_size="16GB")
     tokenizer.save_pretrained(str(fused_dir))
 
     # transformers omits tied lm_head.weight from safetensors, which makes llama-quantize
@@ -132,10 +132,12 @@ def fuse_lora_to_safetensors(
             save_file,
         )
 
-        tensors = load_file(str(single_shard))
+        tensors = {k: v.clone() for k, v in load_file(str(single_shard)).items()}
         if "model.embed_tokens.weight" in tensors and "lm_head.weight" not in tensors:
             tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"].clone()
-            save_file(tensors, str(single_shard), metadata={"format": "pt"})
+            tmp_shard = fused_dir / ".model.safetensors.tmp"
+            save_file(tensors, str(tmp_shard), metadata={"format": "pt"})
+            tmp_shard.replace(single_shard)
 
 
 def run_export(plan: dict[str, Any], *, run_quantize: bool = True) -> dict[str, Any]:

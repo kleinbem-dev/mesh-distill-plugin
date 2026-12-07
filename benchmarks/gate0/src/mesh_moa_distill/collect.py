@@ -133,7 +133,13 @@ def main(argv: list[str] | None = None) -> int:
                         max_tokens=args.max_tokens,
                         timeout=args.timeout,
                     )
-                    content = body["choices"][0]["message"].get("content") or ""
+                    choices = body.get("choices")
+                    msg = (
+                        choices[0].get("message")
+                        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                        else None
+                    )
+                    content = str((msg.get("content") if isinstance(msg, dict) else None) or "")
                     graded = grade_task(task, content)
                     reducer_used = moa_headers.get("x-moa-reducer", "").lower() == "true"
                     event = {
@@ -171,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
                         if args.delay_s > 0:
                             time.sleep(args.delay_s)
                         break
-                except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+                except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
                     event = {
                         "ts": int(time.time()),
                         "task_id": task["id"],

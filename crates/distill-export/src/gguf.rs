@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,6 +10,7 @@ use distill_core::{hash_directory, sha256_file};
 use distill_verify::{Decision, GoNoGoVerdict};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Errors produced during GGUF export, promotion, or Hugging Face staging.
 #[derive(Debug, Error)]
@@ -50,13 +51,23 @@ pub enum ExportError {
         /// Path of the contaminated JSONL file.
         path: String,
     },
-    /// Candidate file did not start with a valid GGUF v2/v3 header or had zero tensors.
-    #[error("invalid GGUF header in {path}: {reason}")]
+    /// Candidate file did not start with a valid GGUF v2/v3 header or had truncated tables/tensor data.
+    #[error("invalid GGUF in {path}: {reason}")]
     InvalidGguf {
         /// Path of the invalid GGUF file.
         path: String,
-        /// Header validation failure reason.
+        /// Header or structural validation failure reason.
         reason: String,
+    },
+    /// Candidate GGUF SHA-256 did not match the digest recorded in the `GO` evaluation report.
+    #[error(
+        "candidate GGUF SHA-256 mismatch: eval report evaluated {expected}, candidate is {actual}"
+    )]
+    DigestMismatch {
+        /// SHA-256 digest recorded during evaluation.
+        expected: String,
+        /// SHA-256 digest of the candidate file supplied to promotion.
+        actual: String,
     },
 }
 
@@ -71,36 +82,314 @@ pub struct GgufHeaderSummary {
     pub metadata_kv_count: u64,
 }
 
-/// Verify that `path` starts with a well-formed GGUF v2/v3 header and declares at least one tensor.
+struct GgufTableReader<R> {
+    reader: R,
+    pos: u64,
+    path: String,
+}
+
+impl<R: Read + Seek> GgufTableReader<R> {
+    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N], ExportError> {
+        let mut buf = [0_u8; N];
+        if let Err(err) = self.reader.read_exact(&mut buf) {
+            if err.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(ExportError::Io {
+                    path: self.path.clone(),
+                    source: err,
+                });
+            }
+            return Err(ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: format!(
+                    "truncated GGUF binary structure at byte {}: {err}",
+                    self.pos
+                ),
+            });
+        }
+        self.pos += u64::try_from(N).unwrap_or(0);
+        Ok(buf)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ExportError> {
+        Ok(u32::from_le_bytes(self.read_bytes::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ExportError> {
+        Ok(u64::from_le_bytes(self.read_bytes::<8>()?))
+    }
+
+    fn skip_exact(&mut self, len: u64, file_len: u64) -> Result<(), ExportError> {
+        let next = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: "GGUF table offset overflow".to_string(),
+            })?;
+        if next > file_len {
+            return Err(ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: format!(
+                    "truncated GGUF field: need {next} bytes, file is {file_len} bytes"
+                ),
+            });
+        }
+        let next_pos =
+            self.reader
+                .seek(SeekFrom::Start(next))
+                .map_err(|source| ExportError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+        self.pos = next_pos;
+        Ok(())
+    }
+
+    fn read_small_string(&mut self, max_len: usize) -> Result<String, ExportError> {
+        let raw_len = self.read_u64()?;
+        let len = usize::try_from(raw_len)
+            .ok()
+            .filter(|&n| n <= max_len)
+            .ok_or_else(|| ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: format!("GGUF string length {raw_len} exceeds {max_len}"),
+            })?;
+        let mut buf = vec![0_u8; len];
+        if let Err(err) = self.reader.read_exact(&mut buf) {
+            if err.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(ExportError::Io {
+                    path: self.path.clone(),
+                    source: err,
+                });
+            }
+            return Err(ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: format!("truncated GGUF string at byte {}: {err}", self.pos),
+            });
+        }
+        self.pos += raw_len;
+        String::from_utf8(buf).map_err(|err| ExportError::InvalidGguf {
+            path: self.path.clone(),
+            reason: format!("non-UTF-8 GGUF identifier: {err}"),
+        })
+    }
+
+    fn skip_metadata_value(
+        &mut self,
+        vtype: u32,
+        file_len: u64,
+        depth: u8,
+    ) -> Result<Option<u32>, ExportError> {
+        if depth > 4 {
+            return Err(ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: "GGUF nested array depth > 4".to_string(),
+            });
+        }
+        match vtype {
+            0 | 1 => {
+                self.skip_exact(1, file_len)?;
+                Ok(None)
+            }
+            7 => {
+                let b = self.read_bytes::<1>()?[0];
+                if b > 1 {
+                    return Err(ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: format!("invalid GGUF bool byte {b}"),
+                    });
+                }
+                Ok(None)
+            }
+            2 | 3 => {
+                self.skip_exact(2, file_len)?;
+                Ok(None)
+            }
+            4 => Ok(Some(self.read_u32()?)),
+            5 | 6 => {
+                self.skip_exact(4, file_len)?;
+                Ok(None)
+            }
+            8 => {
+                let slen = self.read_u64()?;
+                if slen > 64 * 1024 * 1024 {
+                    return Err(ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: format!("GGUF metadata string length {slen} exceeds 64 MiB"),
+                    });
+                }
+                self.skip_exact(slen, file_len)?;
+                Ok(None)
+            }
+            9 => {
+                let elem_type = self.read_u32()?;
+                let count = self.read_u64()?;
+                if count > 16_000_000 {
+                    return Err(ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: format!("GGUF array count {count} exceeds 16M"),
+                    });
+                }
+                let fixed_elem_size = match elem_type {
+                    0 | 1 | 7 => Some(1_u64),
+                    2 | 3 => Some(2_u64),
+                    4..=6 => Some(4_u64),
+                    10..=12 => Some(8_u64),
+                    _ => None,
+                };
+                if let Some(sz) = fixed_elem_size {
+                    let total = count
+                        .checked_mul(sz)
+                        .ok_or_else(|| ExportError::InvalidGguf {
+                            path: self.path.clone(),
+                            reason: "GGUF array byte length overflow".to_string(),
+                        })?;
+                    self.skip_exact(total, file_len)?;
+                } else {
+                    for _ in 0..count {
+                        let _ = self.skip_metadata_value(elem_type, file_len, depth + 1)?;
+                    }
+                }
+                Ok(None)
+            }
+            10..=12 => {
+                self.skip_exact(8, file_len)?;
+                Ok(None)
+            }
+            other => Err(ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: format!("unknown GGUF metadata value type {other}"),
+            }),
+        }
+    }
+    fn verify_tables_and_payload(
+        &mut self,
+        metadata_kv_count: u64,
+        tensor_count: u64,
+        file_len: u64,
+    ) -> Result<(), ExportError> {
+        let mut alignment: u64 = 32;
+        for _ in 0..metadata_kv_count {
+            let key = self.read_small_string(65_536)?;
+            if key.is_empty() {
+                return Err(ExportError::InvalidGguf {
+                    path: self.path.clone(),
+                    reason: "empty GGUF metadata key".to_string(),
+                });
+            }
+            let vtype = self.read_u32()?;
+            let maybe_u32 = self.skip_metadata_value(vtype, file_len, 0)?;
+            if key == "general.alignment" {
+                let Some(align_val) = maybe_u32.filter(|v| *v > 0 && v.is_power_of_two()) else {
+                    return Err(ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: "invalid `general.alignment` metadata value".to_string(),
+                    });
+                };
+                alignment = u64::from(align_val);
+            }
+        }
+
+        let mut min_payload_bytes: u64 = 0;
+        for _ in 0..tensor_count {
+            let name = self.read_small_string(65_536)?;
+            if name.is_empty() {
+                return Err(ExportError::InvalidGguf {
+                    path: self.path.clone(),
+                    reason: "empty GGUF tensor name".to_string(),
+                });
+            }
+            let n_dims = self.read_u32()?;
+            if n_dims > 8 {
+                return Err(ExportError::InvalidGguf {
+                    path: self.path.clone(),
+                    reason: format!("GGUF tensor `{name}` has {n_dims} dims (> 8)"),
+                });
+            }
+            let mut elems: u64 = 1;
+            for _ in 0..n_dims {
+                elems = elems.saturating_mul(self.read_u64()?);
+            }
+            let ggml_type = self.read_u32()?;
+            if ggml_type > 64 {
+                return Err(ExportError::InvalidGguf {
+                    path: self.path.clone(),
+                    reason: format!("GGUF tensor `{name}` has unknown ggml_type {ggml_type}"),
+                });
+            }
+            let rel_offset = self.read_u64()?;
+            let min_tensor_end = if elems > 0 {
+                rel_offset
+                    .checked_add(1)
+                    .ok_or_else(|| ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: format!("GGUF tensor `{name}` offset overflow"),
+                    })?
+            } else {
+                rel_offset
+            };
+            min_payload_bytes = min_payload_bytes.max(min_tensor_end);
+        }
+
+        let rem = self.pos % alignment;
+        let pad = if rem == 0 { 0 } else { alignment - rem };
+        let data_offset = self
+            .pos
+            .checked_add(pad)
+            .and_then(|d| d.checked_add(min_payload_bytes))
+            .ok_or_else(|| ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: "GGUF data offset overflow".to_string(),
+            })?;
+        if file_len < data_offset {
+            return Err(ExportError::InvalidGguf {
+                path: self.path.clone(),
+                reason: format!(
+                    "truncated GGUF tensor payload: file is {file_len} bytes, need at least {data_offset} bytes"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Verify that `path` has a valid GGUF v2/v3 header, parseable KV metadata + tensor tables,
+/// and non-truncated tensor payload bytes.
 ///
 /// # Errors
 ///
 /// Returns [`ExportError::Io`] if the file cannot be opened, or [`ExportError::InvalidGguf`] if
-/// the 24-byte header is truncated, has bad magic, uses an unsupported version, or has `0` tensors.
+/// the header, metadata KV entries, tensor descriptors, or aligned tensor data region are invalid or truncated.
 pub fn verify_gguf_header(path: impl AsRef<Path>) -> Result<GgufHeaderSummary, ExportError> {
     let path = path.as_ref();
-    let display_path = || path.display().to_string();
-    let mut file = File::open(path).map_err(|source| ExportError::Io {
-        path: display_path(),
+    let path_str = path.display().to_string();
+    let file = File::open(path).map_err(|source| ExportError::Io {
+        path: path_str.clone(),
         source,
     })?;
-    let mut hdr = [0_u8; 24];
-    if let Err(err) = file.read_exact(&mut hdr) {
-        return Err(ExportError::InvalidGguf {
-            path: display_path(),
-            reason: format!("truncated 24-byte header: {err}"),
-        });
-    }
+    let file_len = file
+        .metadata()
+        .map_err(|source| ExportError::Io {
+            path: path_str.clone(),
+            source,
+        })?
+        .len();
+    let mut cur = GgufTableReader {
+        reader: BufReader::new(file),
+        pos: 0,
+        path: path_str.clone(),
+    };
+    let hdr = cur.read_bytes::<24>()?;
     if &hdr[0..4] != b"GGUF" {
         return Err(ExportError::InvalidGguf {
-            path: display_path(),
+            path: path_str,
             reason: "missing `GGUF` magic bytes".to_string(),
         });
     }
     let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     if !matches!(version, 2 | 3) {
         return Err(ExportError::InvalidGguf {
-            path: display_path(),
+            path: path_str,
             reason: format!("unsupported GGUF version {version} (expected 2 or 3)"),
         });
     }
@@ -109,13 +398,23 @@ pub fn verify_gguf_header(path: impl AsRef<Path>) -> Result<GgufHeaderSummary, E
     ]);
     if tensor_count == 0 {
         return Err(ExportError::InvalidGguf {
-            path: display_path(),
+            path: path_str,
             reason: "GGUF declares 0 tensors".to_string(),
         });
     }
     let metadata_kv_count = u64::from_le_bytes([
         hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
     ]);
+    if tensor_count > 1_000_000 || metadata_kv_count > 1_000_000 {
+        return Err(ExportError::InvalidGguf {
+            path: path_str,
+            reason: format!(
+                "unreasonable GGUF table counts (tensors={tensor_count}, kv={metadata_kv_count})"
+            ),
+        });
+    }
+    cur.verify_tables_and_payload(metadata_kv_count, tensor_count, file_len)?;
+
     Ok(GgufHeaderSummary {
         version,
         tensor_count,
@@ -315,8 +614,26 @@ pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, Expo
             source,
         })?;
     }
+    if let Some(parent) = plan.quant_gguf.parent() {
+        fs::create_dir_all(parent).map_err(|source| ExportError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
+    for out_file in [&plan.bf16_gguf, &plan.quant_gguf] {
+        if let Err(source) = fs::remove_file(out_file)
+            && source.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(ExportError::Io {
+                path: out_file.display().to_string(),
+                source,
+            });
+        }
+    }
     run_argv(&plan.convert_cmd)?;
     run_argv(&plan.quantize_cmd)?;
+    let _ = verify_gguf_header(&plan.bf16_gguf)?;
+    let _ = verify_gguf_header(&plan.quant_gguf)?;
 
     let adapter_hashes = hash_directory(&plan.adapter_dir).map_err(|source| ExportError::Io {
         path: plan.adapter_dir.display().to_string(),
@@ -327,24 +644,20 @@ pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, Expo
             path: plan.fused_safetensors_dir.display().to_string(),
             source,
         })?;
-    let bf16_gguf_sha256 = plan
-        .bf16_gguf
-        .is_file()
-        .then(|| sha256_file(&plan.bf16_gguf))
-        .transpose()
-        .map_err(|source| ExportError::Io {
-            path: plan.bf16_gguf.display().to_string(),
-            source,
-        })?;
-    let quant_gguf_sha256 = plan
-        .quant_gguf
-        .is_file()
-        .then(|| sha256_file(&plan.quant_gguf))
-        .transpose()
-        .map_err(|source| ExportError::Io {
-            path: plan.quant_gguf.display().to_string(),
-            source,
-        })?;
+    let bf16_gguf_sha256 =
+        Some(
+            sha256_file(&plan.bf16_gguf).map_err(|source| ExportError::Io {
+                path: plan.bf16_gguf.display().to_string(),
+                source,
+            })?,
+        );
+    let quant_gguf_sha256 =
+        Some(
+            sha256_file(&plan.quant_gguf).map_err(|source| ExportError::Io {
+                path: plan.quant_gguf.display().to_string(),
+                source,
+            })?,
+        );
 
     let manifest = ArtifactManifest {
         plan: plan.clone(),
@@ -376,6 +689,42 @@ pub struct PromotedSlot {
     pub previous_gguf: Option<PathBuf>,
 }
 
+fn write_slot_atomic(
+    slot_dir: &Path,
+    active_json_path: &Path,
+    slot: &PromotedSlot,
+) -> Result<(), ExportError> {
+    let tmp_path = slot_dir.join(format!(".active.{}.json.tmp", Uuid::new_v4()));
+    let mut payload = serde_json::to_vec_pretty(slot)?;
+    payload.push(b'\n');
+
+    let write_and_sync = || -> Result<(), std::io::Error> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(source) = write_and_sync() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ExportError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
+    }
+    fs::rename(&tmp_path, active_json_path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        ExportError::Io {
+            path: active_json_path.display().to_string(),
+            source,
+        }
+    })?;
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(slot_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// Promote `candidate_gguf` into `slot_dir/active.json` ONLY when `verdict.decision == Decision::Go`.
 ///
 /// # Errors
@@ -386,12 +735,46 @@ pub fn promote_if_go(
     verdict: &GoNoGoVerdict,
     slot_dir: impl AsRef<Path>,
 ) -> Result<PromotedSlot, ExportError> {
+    promote_verified_if_go(candidate_gguf, verdict, None, slot_dir)
+}
+
+/// Promote `candidate_gguf` into `slot_dir/active.json` when `verdict.decision == Decision::Go`
+/// and (when `expected_sha256` is `Some`) `candidate_gguf`'s SHA-256 matches `expected_sha256`.
+///
+/// # Errors
+///
+/// Returns [`ExportError::GateRejected`], [`ExportError::DigestMismatch`], [`ExportError::InvalidGguf`],
+/// or [`ExportError::Io`].
+pub fn promote_verified_if_go(
+    candidate_gguf: impl AsRef<Path>,
+    verdict: &GoNoGoVerdict,
+    expected_sha256: Option<&str>,
+    slot_dir: impl AsRef<Path>,
+) -> Result<PromotedSlot, ExportError> {
     let candidate_gguf = candidate_gguf.as_ref();
     let slot_dir = slot_dir.as_ref();
     if verdict.decision != Decision::Go {
         return Err(ExportError::GateRejected);
     }
     let _header = verify_gguf_header(candidate_gguf)?;
+    let canonical_candidate =
+        fs::canonicalize(candidate_gguf).map_err(|source| ExportError::Io {
+            path: candidate_gguf.display().to_string(),
+            source,
+        })?;
+    let active_sha256 = sha256_file(&canonical_candidate).map_err(|source| ExportError::Io {
+        path: canonical_candidate.display().to_string(),
+        source,
+    })?;
+    if let Some(exp) = expected_sha256
+        && !exp.eq_ignore_ascii_case(&active_sha256)
+    {
+        return Err(ExportError::DigestMismatch {
+            expected: exp.to_string(),
+            actual: active_sha256,
+        });
+    }
+
     fs::create_dir_all(slot_dir).map_err(|source| ExportError::Io {
         path: slot_dir.display().to_string(),
         source,
@@ -404,33 +787,30 @@ pub fn promote_if_go(
             source,
         })?;
         let old: PromotedSlot = serde_json::from_str(&raw)?;
-        Some(old.active_gguf)
+        let old_active = fs::canonicalize(&old.active_gguf).unwrap_or(old.active_gguf);
+        if old_active == canonical_candidate {
+            if old.active_sha256 == active_sha256 {
+                return Ok(PromotedSlot {
+                    active_gguf: canonical_candidate,
+                    active_sha256,
+                    previous_gguf: old.previous_gguf,
+                });
+            }
+            old.previous_gguf
+        } else {
+            Some(old_active)
+        }
     } else {
         None
     };
 
-    let active_sha256 = sha256_file(candidate_gguf).map_err(|source| ExportError::Io {
-        path: candidate_gguf.display().to_string(),
-        source,
-    })?;
     let slot = PromotedSlot {
-        active_gguf: candidate_gguf.to_path_buf(),
+        active_gguf: canonical_candidate,
         active_sha256,
         previous_gguf: previous,
     };
 
-    let tmp_path = slot_dir.join(".active.json.tmp");
-    let mut payload = serde_json::to_vec_pretty(&slot)?;
-    payload.push(b'\n');
-    fs::write(&tmp_path, payload).map_err(|source| ExportError::Io {
-        path: tmp_path.display().to_string(),
-        source,
-    })?;
-    fs::rename(&tmp_path, &active_json_path).map_err(|source| ExportError::Io {
-        path: active_json_path.display().to_string(),
-        source,
-    })?;
-
+    write_slot_atomic(slot_dir, &active_json_path, &slot)?;
     Ok(slot)
 }
 
@@ -452,6 +832,7 @@ pub fn rollback_promotion(slot_dir: impl AsRef<Path>) -> Result<PromotedSlot, Ex
             slot_dir.display().to_string(),
         ));
     };
+    let _header = verify_gguf_header(&prev)?;
     let active_sha256 = sha256_file(&prev).map_err(|source| ExportError::Io {
         path: prev.display().to_string(),
         source,
@@ -461,16 +842,6 @@ pub fn rollback_promotion(slot_dir: impl AsRef<Path>) -> Result<PromotedSlot, Ex
         active_sha256,
         previous_gguf: None,
     };
-    let tmp_path = slot_dir.join(".active.json.tmp");
-    let mut payload = serde_json::to_vec_pretty(&restored)?;
-    payload.push(b'\n');
-    fs::write(&tmp_path, payload).map_err(|source| ExportError::Io {
-        path: tmp_path.display().to_string(),
-        source,
-    })?;
-    fs::rename(&tmp_path, &active_json_path).map_err(|source| ExportError::Io {
-        path: active_json_path.display().to_string(),
-        source,
-    })?;
+    write_slot_atomic(slot_dir, &active_json_path, &restored)?;
     Ok(restored)
 }

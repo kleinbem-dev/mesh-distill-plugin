@@ -74,9 +74,12 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         if name_str.starts_with('.') || name_str == "target" || name_str == "__pycache__" {
             continue;
         }
-        if path.is_dir() {
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
             walk_files(&path, out)?;
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "py")) {
+        } else if ft.is_file()
+            && matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "py"))
+        {
             out.push(path);
         }
     }

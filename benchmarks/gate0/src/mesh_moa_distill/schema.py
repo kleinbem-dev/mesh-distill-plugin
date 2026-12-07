@@ -100,6 +100,23 @@ def parse_strict_json(raw: str) -> tuple[dict[str, Any] | None, bool, str | None
     except json.JSONDecodeError:
         pass
 
+    for fence in ("```json", "```JSON", "```"):
+        open_idx = cleaned.find(fence)
+        if open_idx != -1:
+            after_open = cleaned[open_idx + len(fence) :]
+            close_idx = after_open.find("```")
+            if close_idx != -1:
+                try:
+                    obj = json.loads(after_open[:close_idx].strip())
+                    if isinstance(obj, dict):
+                        return (
+                            cast(dict[str, Any], obj),
+                            False,
+                            "wrapped in non-JSON text or markdown fence",
+                        )
+                except json.JSONDecodeError:
+                    pass
+
     # Fallback extraction for diagnostics only (strict_json stays False).
     start = cleaned.find("{")
     end = cleaned.rfind("}")

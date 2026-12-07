@@ -12,7 +12,7 @@ use distill_core::{
     VerificationMode, load_tasks, prepare_dataset,
 };
 use distill_export::{
-    DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, promote_if_go,
+    DatasetStageSpec, ExportBackend, ModelStageSpec, build_export_plan, promote_verified_if_go,
     rollback_promotion, stage_dataset_repo, stage_model_repo,
 };
 use distill_verify::{
@@ -69,6 +69,9 @@ fn verify_suite_references(tasks_path: &Path) -> Result<()> {
             verified += 1;
         }
     }
+    if verified == 0 {
+        bail!("no reference solutions found in {}", tasks_path.display());
+    }
     println!(
         "verified {verified} reference solution(s) across {} total tasks in {}",
         tasks.len(),
@@ -124,13 +127,14 @@ fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool
             GateThresholds::default(),
         );
         let wlt = compute_win_loss_tie(&base_rep, &tuned_rep, "eval");
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "verdict": verdict,
-                "eval_win_loss_tie": wlt,
-            }))?
-        );
+        let mut out_json = json!({
+            "verdict": verdict,
+            "eval_win_loss_tie": wlt,
+        });
+        if let Some(tr) = &teacher_rep {
+            out_json["teacher_summary"] = serde_json::to_value(&tr.summary)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&out_json)?);
     } else {
         let b_name = base
             .file_name()
@@ -235,12 +239,36 @@ fn cmd_promote(
 ) -> Result<()> {
     let base_rep = load_report(base_report)?;
     let tuned_rep = load_report(tuned_report)?;
+    if !base_rep.results.is_empty() || !tuned_rep.results.is_empty() {
+        let base_ids: std::collections::BTreeSet<(&str, &str)> = base_rep
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        let tuned_ids: std::collections::BTreeSet<(&str, &str)> = tuned_rep
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        if base_ids.is_empty() || base_ids != tuned_ids {
+            bail!(
+                "refusing promotion: base ({}) and tuned ({}) reports do not cover the same evaluated task set",
+                base_report.display(),
+                tuned_report.display()
+            );
+        }
+    }
     let verdict = evaluate_go_no_go(
         &base_rep.summary,
         &tuned_rep.summary,
         GateThresholds::default(),
     );
-    let slot = promote_if_go(candidate_gguf, &verdict, slot_dir)?;
+    let slot = promote_verified_if_go(
+        candidate_gguf,
+        &verdict,
+        tuned_rep.model_sha256.as_deref(),
+        slot_dir,
+    )?;
     println!("{}", serde_json::to_string_pretty(&slot)?);
     Ok(())
 }
@@ -341,9 +369,13 @@ fn main() -> Result<()> {
         }) => {
             let parsed_splits: Vec<Split> = splits
                 .split(',')
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(Split::from_str)
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            if parsed_splits.is_empty() {
+                bail!("--splits must name at least one split");
+            }
             let report = evaluate_endpoint(&GradeEndpointOptions {
                 base_url: &base_url,
                 model: &model,
@@ -389,8 +421,7 @@ fn main() -> Result<()> {
         }
         Some(Command::StageHf { target }) => cmd_stage_hf(target),
         Some(Command::Job { action }) => run_job_cli(&cli.plugin_args, action),
-        Some(Command::Plugin { args }) => run_async_plugin(args),
-        None => run_async_plugin(cli.plugin_args),
+        Some(Command::Plugin) | None => run_async_plugin(cli.plugin_args),
     }
 }
 
@@ -443,11 +474,16 @@ fn run_job_cli(plugin_args: &mesh_distill::cli::PluginArgs, action: JobCmd) -> R
                 .enable_all()
                 .build()?;
             rt.block_on(async move {
+                let policy = if plugin_args.no_preempt {
+                    PreemptPolicy::AllowConcurrent
+                } else {
+                    PreemptPolicy::PreemptOnInference
+                };
                 let sup = TrainerSupervisor::new(
                     store.clone(),
                     plugin_args.worker_python.clone(),
                     plugin_args.worker_script.clone(),
-                    PreemptPolicy::PreemptOnInference,
+                    policy,
                 );
                 let _ = sup.start_job(&id).await?;
                 loop {

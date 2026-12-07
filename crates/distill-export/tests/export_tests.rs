@@ -3,17 +3,38 @@
 use std::fs;
 use std::path::Path;
 
-use distill_export::{ExportError, promote_if_go, rollback_promotion, verify_gguf_header};
+use distill_export::{
+    ExportError, promote_if_go, promote_verified_if_go, rollback_promotion, verify_gguf_header,
+};
 use distill_verify::{Decision, GateCheckResults, GateStatus, GoNoGoVerdict};
 use tempfile::tempdir;
 
-fn write_minimal_gguf_v3(path: &Path, tensor_count: u64, payload_tag: &[u8]) {
-    let mut bytes = Vec::with_capacity(24 + payload_tag.len());
+fn write_minimal_gguf_v3(path: &Path, payload_tag: &[u8]) {
+    let mut bytes = Vec::new();
     bytes.extend_from_slice(b"GGUF");
     bytes.extend_from_slice(&3_u32.to_le_bytes());
-    bytes.extend_from_slice(&tensor_count.to_le_bytes());
-    bytes.extend_from_slice(&12_u64.to_le_bytes());
+    bytes.extend_from_slice(&1_u64.to_le_bytes());
+    bytes.extend_from_slice(&1_u64.to_le_bytes());
+
+    let key = b"general.name";
+    bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&8_u32.to_le_bytes());
+    bytes.extend_from_slice(&(payload_tag.len() as u64).to_le_bytes());
     bytes.extend_from_slice(payload_tag);
+
+    let tname = b"weight";
+    bytes.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(tname);
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u64.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u64.to_le_bytes());
+
+    while !bytes.len().is_multiple_of(32) {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&1.0_f32.to_le_bytes());
     fs::write(path, bytes).expect("write synthetic gguf");
 }
 
@@ -37,19 +58,35 @@ fn dummy_verdict(decision: Decision) -> GoNoGoVerdict {
 }
 
 #[test]
-fn promote_blocks_no_go_and_corrupt_gguf_and_supports_atomic_rollback() {
+fn promote_blocks_no_go_truncated_and_digest_mismatch_and_supports_atomic_rollback() {
     let dir = tempdir().expect("tempdir");
     let bad_gguf = dir.path().join("corrupt.gguf");
     fs::write(&bad_gguf, b"not-a-gguf").unwrap();
+
+    let header_only_gguf = dir.path().join("header_only.gguf");
+    let mut hdr_only = Vec::new();
+    hdr_only.extend_from_slice(b"GGUF");
+    hdr_only.extend_from_slice(&3_u32.to_le_bytes());
+    hdr_only.extend_from_slice(&1_u64.to_le_bytes());
+    hdr_only.extend_from_slice(&0_u64.to_le_bytes());
+    fs::write(&header_only_gguf, hdr_only).unwrap();
+    assert!(
+        matches!(
+            verify_gguf_header(&header_only_gguf),
+            Err(ExportError::InvalidGguf { .. })
+        ),
+        "24-byte header-only truncated GGUF must be rejected"
+    );
+
     let v1_gguf = dir.path().join("m1.gguf");
     let v2_gguf = dir.path().join("m2.gguf");
-    write_minimal_gguf_v3(&v1_gguf, 399, b"v1");
-    write_minimal_gguf_v3(&v2_gguf, 399, b"v2");
+    write_minimal_gguf_v3(&v1_gguf, b"v1");
+    write_minimal_gguf_v3(&v2_gguf, b"v2");
     let slot_dir = dir.path().join("slot");
 
     let hdr = verify_gguf_header(&v1_gguf).unwrap();
     assert_eq!(hdr.version, 3);
-    assert_eq!(hdr.tensor_count, 399);
+    assert_eq!(hdr.tensor_count, 1);
 
     let corrupt = promote_if_go(&bad_gguf, &dummy_verdict(Decision::Go), &slot_dir);
     assert!(matches!(corrupt, Err(ExportError::InvalidGguf { .. })));
@@ -57,14 +94,38 @@ fn promote_blocks_no_go_and_corrupt_gguf_and_supports_atomic_rollback() {
     let rejected = promote_if_go(&v1_gguf, &dummy_verdict(Decision::NoGo), &slot_dir);
     assert!(matches!(rejected, Err(ExportError::GateRejected)));
 
+    let canonical_v1 = fs::canonicalize(&v1_gguf).unwrap();
+    let canonical_v2 = fs::canonicalize(&v2_gguf).unwrap();
+
     let first = promote_if_go(&v1_gguf, &dummy_verdict(Decision::Go), &slot_dir).unwrap();
-    assert_eq!(first.active_gguf, v1_gguf);
+    assert_eq!(first.active_gguf, canonical_v1);
     assert!(first.previous_gguf.is_none());
 
+    let wrong_digest = promote_verified_if_go(
+        &v2_gguf,
+        &dummy_verdict(Decision::Go),
+        Some(&first.active_sha256),
+        &slot_dir,
+    );
+    assert!(matches!(
+        wrong_digest,
+        Err(ExportError::DigestMismatch { .. })
+    ));
+
     let second = promote_if_go(&v2_gguf, &dummy_verdict(Decision::Go), &slot_dir).unwrap();
-    assert_eq!(second.active_gguf, v2_gguf);
-    assert_eq!(second.previous_gguf.as_deref(), Some(v1_gguf.as_path()));
+    assert_eq!(second.active_gguf, canonical_v2);
+    assert_eq!(
+        second.previous_gguf.as_deref(),
+        Some(canonical_v1.as_path())
+    );
+
+    let repromoted = promote_if_go(&v2_gguf, &dummy_verdict(Decision::Go), &slot_dir).unwrap();
+    assert_eq!(
+        repromoted.previous_gguf.as_deref(),
+        Some(canonical_v1.as_path()),
+        "re-promoting the same path must preserve previous_gguf"
+    );
 
     let rolled_back = rollback_promotion(&slot_dir).unwrap();
-    assert_eq!(rolled_back.active_gguf, v1_gguf);
+    assert_eq!(rolled_back.active_gguf, canonical_v1);
 }

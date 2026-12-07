@@ -452,6 +452,89 @@ struct RawTaskWire {
     answer_forbidden: Vec<String>,
 }
 
+fn validate_regex_list(
+    patterns: &[String],
+    field: &str,
+    path: &str,
+    line: usize,
+) -> Result<(), SchemaError> {
+    for pat in patterns {
+        regex::RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| SchemaError::InvalidTask {
+                path: path.to_string(),
+                line,
+                detail: format!("invalid regex in `{field}` ({pat:?}): {err}"),
+            })?;
+    }
+    Ok(())
+}
+
+fn build_task_spec(
+    wire: RawTaskWire,
+    path_str: &str,
+    line_no: usize,
+) -> Result<(String, Split, String, Option<String>, TaskSpec), SchemaError> {
+    let spec = if matches!(wire.split, Split::Control | Split::TrainReplay) {
+        validate_regex_list(&wire.answer_any, "answer_any", path_str, line_no)?;
+        validate_regex_list(
+            &wire.answer_forbidden,
+            "answer_forbidden",
+            path_str,
+            line_no,
+        )?;
+        TaskSpec::Control {
+            answer_any: wire.answer_any,
+            answer_forbidden: wire.answer_forbidden,
+        }
+    } else if wire.task_type.as_deref() == Some("exec") {
+        let exec_kind = wire.exec_kind.ok_or_else(|| SchemaError::InvalidTask {
+            path: path_str.to_string(),
+            line: line_no,
+            detail: "exec task missing exec_kind".to_string(),
+        })?;
+        TaskSpec::Exec {
+            exec_kind,
+            schema_mode: wire.schema_mode,
+            public_cases: wire.public_cases,
+            hidden_cases: wire.hidden_cases,
+            reference_solution: wire.reference_solution,
+        }
+    } else {
+        let expected_tool = wire.expected_tool.ok_or_else(|| SchemaError::InvalidTask {
+            path: path_str.to_string(),
+            line: line_no,
+            detail: "CLI task missing expected_tool".to_string(),
+        })?;
+        let expected_category = wire
+            .expected_category
+            .ok_or_else(|| SchemaError::InvalidTask {
+                path: path_str.to_string(),
+                line: line_no,
+                detail: "CLI task missing expected_category".to_string(),
+            })?;
+        validate_regex_list(&wire.diagnosis_any, "diagnosis_any", path_str, line_no)?;
+        validate_regex_list(
+            &wire.diagnosis_forbidden,
+            "diagnosis_forbidden",
+            path_str,
+            line_no,
+        )?;
+        validate_regex_list(&wire.fix_any, "fix_any", path_str, line_no)?;
+        validate_regex_list(&wire.fix_forbidden, "fix_forbidden", path_str, line_no)?;
+        TaskSpec::CliOps {
+            expected_tool,
+            expected_category,
+            diagnosis_any: wire.diagnosis_any,
+            diagnosis_forbidden: wire.diagnosis_forbidden,
+            fix_any: wire.fix_any,
+            fix_forbidden: wire.fix_forbidden,
+        }
+    };
+    Ok((wire.id, wire.split, wire.prompt, wire.system_prompt, spec))
+}
+
 /// Load tasks from a JSONL file, optionally filtering to `allowed_splits` when non-empty.
 ///
 /// # Errors
@@ -469,6 +552,7 @@ pub fn load_tasks(
     })?;
     let reader = BufReader::new(file);
     let mut tasks = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
 
     for (idx, line_res) in reader.lines().enumerate() {
         let line_no = idx + 1;
@@ -487,6 +571,20 @@ pub fn load_tasks(
                 source,
             })?;
 
+        if wire.id.trim().is_empty() || wire.prompt.trim().is_empty() {
+            return Err(SchemaError::InvalidTask {
+                path: display_path(),
+                line: line_no,
+                detail: "task id and prompt must be non-empty".to_string(),
+            });
+        }
+        if !seen_ids.insert(wire.id.clone()) {
+            return Err(SchemaError::InvalidTask {
+                path: display_path(),
+                line: line_no,
+                detail: format!("duplicate task id `{}`", wire.id),
+            });
+        }
         if !allowed_splits.is_empty() && !allowed_splits.contains(&wire.split) {
             continue;
         }
@@ -497,53 +595,13 @@ pub fn load_tasks(
                 line: line_no,
                 source,
             })?;
-
-        let spec = if matches!(wire.split, Split::Control | Split::TrainReplay) {
-            TaskSpec::Control {
-                answer_any: wire.answer_any,
-                answer_forbidden: wire.answer_forbidden,
-            }
-        } else if wire.task_type.as_deref() == Some("exec") {
-            let exec_kind = wire.exec_kind.ok_or_else(|| SchemaError::InvalidTask {
-                path: display_path(),
-                line: line_no,
-                detail: "exec task missing exec_kind".to_string(),
-            })?;
-            TaskSpec::Exec {
-                exec_kind,
-                schema_mode: wire.schema_mode,
-                public_cases: wire.public_cases,
-                hidden_cases: wire.hidden_cases,
-                reference_solution: wire.reference_solution,
-            }
-        } else {
-            let expected_tool = wire.expected_tool.ok_or_else(|| SchemaError::InvalidTask {
-                path: display_path(),
-                line: line_no,
-                detail: "CLI task missing expected_tool".to_string(),
-            })?;
-            let expected_category =
-                wire.expected_category
-                    .ok_or_else(|| SchemaError::InvalidTask {
-                        path: display_path(),
-                        line: line_no,
-                        detail: "CLI task missing expected_category".to_string(),
-                    })?;
-            TaskSpec::CliOps {
-                expected_tool,
-                expected_category,
-                diagnosis_any: wire.diagnosis_any,
-                diagnosis_forbidden: wire.diagnosis_forbidden,
-                fix_any: wire.fix_any,
-                fix_forbidden: wire.fix_forbidden,
-            }
-        };
-
+        let path_str = display_path();
+        let (id, split, prompt, system_prompt, spec) = build_task_spec(wire, &path_str, line_no)?;
         tasks.push(Task {
-            id: wire.id,
-            split: wire.split,
-            prompt: wire.prompt,
-            system_prompt: wire.system_prompt,
+            id,
+            split,
+            prompt,
+            system_prompt,
             spec,
             raw_json,
         });
@@ -615,6 +673,20 @@ pub fn parse_strict_json_object(raw: &str) -> ParseJsonOutcome {
             };
         }
         Err(_) => {}
+    }
+
+    for fence in ["```json", "```JSON", "```"] {
+        if let Some(after_open) = cleaned.find(fence).map(|i| &cleaned[i + fence.len()..])
+            && let Some(close_idx) = after_open.find("```")
+        {
+            let block = after_open[..close_idx].trim();
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(block) {
+                return ParseJsonOutcome::WrappedObject {
+                    object: map,
+                    reason: "wrapped in non-JSON text or markdown fence".to_string(),
+                };
+            }
+        }
     }
 
     if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}'))

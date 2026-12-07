@@ -10,6 +10,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any, cast
 
 from .schema import (
@@ -22,10 +24,10 @@ from .schema import (
 _EXEC_TIMEOUT_S = 2.0
 _SQL_MAX_VM_STEPS = 200_000
 
-_JQ_FORBIDDEN_RE = re.compile(r"(?<![.\"'a-zA-Z0-9_])(?:env\b|\$ENV\b|input_filename\b|debug\b)")
+_JQ_FORBIDDEN_TOKENS = ("env", "$ENV", "input_filename", "debug", "import", "include")
 
 _SQL_FORBIDDEN_RE = re.compile(
-    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|REPLACE|REINDEX)\b",
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|REPLACE\s+INTO|REINDEX)\b",
     re.IGNORECASE,
 )
 
@@ -38,7 +40,6 @@ _PY_ALLOWED_IMPORTS = frozenset(
         "csv",
         "datetime",
         "decimal",
-        "fnmatch",
         "fractions",
         "functools",
         "heapq",
@@ -46,7 +47,6 @@ _PY_ALLOWED_IMPORTS = frozenset(
         "itertools",
         "json",
         "math",
-        "operator",
         "re",
         "statistics",
         "string",
@@ -89,30 +89,87 @@ _PY_FORBIDDEN_ATTRS = frozenset(
 )
 
 _PY_RUNNER_SCRIPT = r"""
-import json, resource, sys
+import builtins, json, os, resource, sys
+
+ALLOWED_IMPORTS = {
+    "bisect","calendar","collections","copy","csv","datetime","decimal",
+    "fractions","functools","heapq","ipaddress","itertools",
+    "json","math","re","statistics","string","typing",
+}
+for _pre in tuple(ALLOWED_IMPORTS) + ("collections.abc",):
+    __import__(_pre)
+
+_result_fd = os.dup(1)
+os.dup2(2, 1)
+
+def _emit(obj):
+    os.write(_result_fd, json.dumps(obj).encode("utf-8"))
+    os.close(_result_fd)
 
 try:
     resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
     resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 except (OSError, ValueError):
     pass
 
+FORBIDDEN_NAMES = {
+    "__builtins__","__import__","__loader__","__spec__","breakpoint",
+    "compile","delattr","eval","exec","getattr","globals","input","locals",
+    "open","setattr","vars",
+}
+
+_orig_import = builtins.__import__
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0 or name.split(".")[0] not in ALLOWED_IMPORTS:
+        raise ImportError(f"forbidden import: {name}")
+    return _orig_import(name, globals, locals, fromlist, level)
+
+_safe_builtins = {
+    k: getattr(builtins, k)
+    for k in dir(builtins)
+    if k not in FORBIDDEN_NAMES and not k.startswith("_")
+}
+_safe_builtins["__import__"] = _safe_import
+_safe_builtins["__build_class__"] = builtins.__build_class__
+_safe_builtins["__name__"] = "__exec_eval__"
+
 payload = json.loads(sys.stdin.read())
+sys.stdin.close()
 code = payload["code"]
 cases = payload["cases"]
-ns = {"__name__": "__exec_eval__"}
+code_obj = compile(code, "<solution>", "exec")
+
+_BLOCKED_EVENTS = (
+    "os.", "subprocess.", "socket.", "urllib.", "http.", "ftplib.",
+    "smtplib.", "poplib.", "imaplib.", "telnetlib.", "ctypes.",
+    "mmap.", "fcntl.", "pty.", "syslog.", "webbrowser.", "sqlite3.",
+    "shutil.", "tempfile.", "glob.", "pathlib.", "cpython.run_",
+)
+def _audit(event, args):
+    if event == "open":
+        raise RuntimeError("sandbox blocked file open")
+    if event == "import":
+        if args and isinstance(args[0], str) and args[0].split(".")[0] in ALLOWED_IMPORTS:
+            return
+        raise RuntimeError(f"sandbox blocked import: {args}")
+    if event.startswith(_BLOCKED_EVENTS):
+        raise RuntimeError(f"sandbox blocked event: {event}")
+
+sys.addaudithook(_audit)
+
+ns = {"__name__": "__exec_eval__", "__builtins__": _safe_builtins}
 try:
-    exec(compile(code, "<solution>", "exec"), ns, ns)
+    exec(code_obj, ns, ns)
     fn = ns.get("solve")
     if not callable(fn):
-        print(json.dumps({"ok": False, "error": "missing callable solve(data)"}))
-        sys.exit(0)
-    outputs = []
-    for item in cases:
-        outputs.append(fn(item))
-    print(json.dumps({"ok": True, "outputs": outputs}))
-except Exception as exc:
-    print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+        _emit({"ok": False, "error": "missing callable solve(data)"})
+    else:
+        outputs = [fn(item) for item in cases]
+        _emit({"ok": True, "outputs": outputs})
+except BaseException as exc:
+    is_viol = isinstance(exc, RuntimeError) and str(exc).startswith("sandbox blocked")
+    _emit({"ok": False, "violation": is_viol, "error": f"{type(exc).__name__}: {exc}"})
 """
 
 
@@ -122,10 +179,16 @@ def canonical_equal(actual: Any, expected: Any, *, tol: float = 1e-6) -> bool:
         return type(actual) is type(expected) and actual == expected
     if expected is None or actual is None:
         return actual is None and expected is None
+    if type(expected) is int and type(actual) is int:
+        return actual == expected
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
-        if math.isnan(float(actual)) or math.isinf(float(actual)):
+        try:
+            af, bf = float(actual), float(expected)
+        except OverflowError:
             return False
-        return abs(float(actual) - float(expected)) <= tol * max(1.0, abs(float(expected)))
+        if not math.isfinite(af) or not math.isfinite(bf):
+            return False
+        return abs(af - bf) <= tol * max(1.0, abs(bf))
     if isinstance(expected, str) and isinstance(actual, str):
         return actual == expected
     if isinstance(expected, list) and isinstance(actual, list):
@@ -143,13 +206,44 @@ def canonical_equal(actual: Any, expected: Any, *, tol: float = 1e-6) -> bool:
     return False
 
 
-def _strip_sql_comments(sql: str) -> str:
-    no_line = re.sub(r"--[^\n]*", "", sql)
-    return re.sub(r"/\*.*?\*/", "", no_line, flags=re.DOTALL).strip()
+def _strip_sql_comments_and_literals(sql: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+        elif ch in {"'", '"'}:
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(quote)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out).strip()
 
 
 def _check_sql_safety(sql: str) -> str | None:
-    cleaned = _strip_sql_comments(sql)
+    cleaned = _strip_sql_comments_and_literals(sql)
     if not cleaned:
         return "empty SQL query"
     trimmed = cleaned.rstrip(";").strip()
@@ -167,11 +261,14 @@ def _run_sql_case(setup_sql: str, query: str) -> tuple[bool, Any, str | None]:
     try:
         conn.executescript(setup_sql)
         steps = 0
+        t0 = time.monotonic()
 
         def _progress() -> int:
             nonlocal steps
-            steps += 1
-            return 1 if steps > _SQL_MAX_VM_STEPS else 0
+            steps += 1000
+            return (
+                1 if (steps > _SQL_MAX_VM_STEPS or time.monotonic() - t0 > _EXEC_TIMEOUT_S) else 0
+            )
 
         def _authorizer(
             action: int, _arg1: str | None, _arg2: str | None, _db: str | None, _trig: str | None
@@ -195,10 +292,40 @@ def _run_sql_case(setup_sql: str, query: str) -> tuple[bool, Any, str | None]:
         conn.close()
 
 
+def _contains_forbidden_jq_ident(expr: str) -> bool:
+    i = 0
+    n = len(expr)
+    in_string = False
+    word_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+    block_prev = word_chars | {".", '"', "'"}
+    while i < n:
+        ch = expr[i]
+        if in_string:
+            if ch == "\\":
+                i = min(n, i + 2)
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if not (i > 0 and expr[i - 1] in block_prev):
+            for tok in _JQ_FORBIDDEN_TOKENS:
+                if expr.startswith(tok, i):
+                    end = i + len(tok)
+                    if not (end < n and expr[end] in word_chars):
+                        return True
+        i += 1
+    return False
+
+
 def _check_jq_safety(expr: str) -> str | None:
     if not expr.strip():
         return "empty jq expression"
-    if _JQ_FORBIDDEN_RE.search(expr):
+    if _contains_forbidden_jq_ident(expr):
         return "forbidden jq host-environment operator"
     return None
 
@@ -264,14 +391,17 @@ def _check_python_safety(code: str) -> tuple[bool, str | None, bool]:
 def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], str | None]:
     payload = json.dumps({"code": code, "cases": inputs})
     try:
-        proc = subprocess.run(  # noqa: S603 - explicit argv list, shell=False
-            [sys.executable, "-I", "-c", _PY_RUNNER_SCRIPT],
-            input=payload,
-            text=True,
-            capture_output=True,
-            timeout=_EXEC_TIMEOUT_S,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as sandbox_cwd:
+            proc = subprocess.run(  # noqa: S603 - explicit argv list, shell=False
+                [sys.executable, "-I", "-S", "-B", "-c", _PY_RUNNER_SCRIPT],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=_EXEC_TIMEOUT_S,
+                cwd=sandbox_cwd,
+                env={},
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         return False, [], "python execution timed out"
     if proc.returncode != 0:
@@ -287,7 +417,14 @@ def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], st
         return False, [], "python runner produced non-JSON output"
     if not resp.get("ok"):
         return False, [], str(resp.get("error") or "python execution failed")
-    return True, cast(list[Any], resp["outputs"]), None
+    outputs = resp.get("outputs")
+    if not isinstance(outputs, list) or len(outputs) != len(inputs):
+        return (
+            False,
+            [],
+            f"python runner returned {len(outputs) if isinstance(outputs, list) else 0} outputs, expected {len(inputs)}",
+        )
+    return True, cast(list[Any], outputs), None
 
 
 def _eval_cases(
@@ -349,7 +486,11 @@ def grade_exec_response(task: dict[str, Any], raw_output: str) -> dict[str, Any]
         EXEC_PLAN_REQUIRED_KEYS if task.get("schema_mode") == "plan_first" else EXEC_REQUIRED_KEYS
     )
     if parsed is not None:
-        exact_keys = set(parsed.keys()) == set(required_keys)
+        exact_keys = (
+            tuple(parsed.keys()) == required_keys
+            if task.get("schema_mode") == "plan_first"
+            else set(parsed.keys()) == set(required_keys)
+        )
         non_empty = exact_keys and all(
             isinstance(parsed.get(k), str) and bool(parsed[k].strip()) for k in required_keys
         )
@@ -365,6 +506,26 @@ def grade_exec_response(task: dict[str, Any], raw_output: str) -> dict[str, Any]
             reasons.append(f"expected kind={expected_kind!r}, got {parsed.get('kind')!r}")
 
         if valid_kind:
+            pub_cases = cast(list[dict[str, Any]], task.get("public_cases", []))
+            hid_cases = cast(list[dict[str, Any]], task.get("hidden_cases", []))
+            if not pub_cases and not hid_cases:
+                reasons.append("exec task defines no public or hidden test cases")
+                should_escalate = True
+                style_score = (20 if checks["strict_json"] else 0) + (
+                    20 if checks["schema_exact"] else 0
+                )
+                return {
+                    "task_id": task["id"],
+                    "split": task["split"],
+                    "score": style_score,
+                    "style_score": style_score,
+                    "reasoning_score": 0,
+                    "strict_pass": False,
+                    "grounding_violation": False,
+                    "should_escalate": should_escalate,
+                    "checks": checks,
+                    "reasons": reasons,
+                }
             solution = parsed["solution"].strip()
             safety_err: str | None = None
             is_violation = False

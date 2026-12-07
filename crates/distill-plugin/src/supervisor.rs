@@ -106,6 +106,7 @@ struct SupervisorInner {
     active_inferences: BTreeSet<u64>,
     running: Option<RunningWorker>,
     admitting: Option<JobId>,
+    cancel_admitting: bool,
     preemptions_total: u64,
     preempt_policy: PreemptPolicy,
 }
@@ -152,6 +153,7 @@ impl TrainerSupervisor {
                 active_inferences: BTreeSet::new(),
                 running: None,
                 admitting: None,
+                cancel_admitting: false,
                 preemptions_total: 0,
                 preempt_policy,
             })),
@@ -170,8 +172,58 @@ impl TrainerSupervisor {
         guard.observation_state = state.into();
     }
 
+    async fn persist_transition(&self, id: JobId, phase: JobPhase, detail: String) {
+        let store = self.store.clone();
+        match tokio::task::spawn_blocking(move || store.transition(&id, phase, Some(detail))).await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::error!("failed persisting job transition to {phase}: {err}");
+            }
+            Err(err) => {
+                tracing::error!("job transition task panicked: {err}");
+            }
+        }
+    }
+
+    fn take_finished_locked(
+        guard: &mut SupervisorInner,
+    ) -> Option<(JobId, std::process::ExitStatus)> {
+        let finished_status = guard
+            .running
+            .as_mut()
+            .and_then(|w| w.child.try_wait().ok().flatten())?;
+        let done = guard.running.take()?;
+        Some((done.job_id, finished_status))
+    }
+
+    async fn reap_finished_if_any(&self) {
+        let finished = {
+            let mut guard = self.inner.lock().await;
+            Self::take_finished_locked(&mut guard)
+        };
+        if let Some((job_id, exit_status)) = finished {
+            if exit_status.success() {
+                self.persist_transition(
+                    job_id,
+                    JobPhase::Succeeded,
+                    "isolated trainer worker completed".to_string(),
+                )
+                .await;
+            } else {
+                self.persist_transition(
+                    job_id,
+                    JobPhase::Failed,
+                    format!("trainer worker exited with {exit_status}"),
+                )
+                .await;
+            }
+        }
+    }
+
     /// Apply initial `InferenceObservationSnapshot` and preempt if host is already busy.
     pub async fn apply_observation_snapshot(&self, snap: &proto::InferenceObservationSnapshot) {
+        self.reap_finished_if_any().await;
         let should_preempt = {
             let mut guard = self.inner.lock().await;
             guard.observation_state = "subscribed".to_string();
@@ -189,6 +241,7 @@ impl TrainerSupervisor {
 
     /// Apply an incremental `InferenceObservationBatch` and preempt immediately on `Started`.
     pub async fn apply_observation_batch(&self, batch: proto::InferenceObservationBatch) {
+        self.reap_finished_if_any().await;
         let should_preempt = {
             let mut guard = self.inner.lock().await;
             if let Some(resync) = &batch.resync {
@@ -219,8 +272,8 @@ impl TrainerSupervisor {
 
     /// Inspect current idle-GPU and active-worker status, reaping exited workers cleanly.
     pub async fn status(&self) -> SupervisorStatus {
-        let mut guard = self.inner.lock().await;
-        self.poll_finished_locked(&mut guard);
+        self.reap_finished_if_any().await;
+        let guard = self.inner.lock().await;
         SupervisorStatus {
             observation_state: guard.observation_state.clone(),
             active_inference_count: guard.active_inferences.len(),
@@ -234,44 +287,38 @@ impl TrainerSupervisor {
         }
     }
 
-    fn poll_finished_locked(&self, guard: &mut SupervisorInner) {
-        let finished_status = guard
-            .running
-            .as_mut()
-            .and_then(|w| w.child.try_wait().ok().flatten());
-        if let Some(exit_status) = finished_status
-            && let Some(done) = guard.running.take()
-        {
-            if exit_status.success() {
-                let _ = self.store.transition(
-                    &done.job_id,
-                    JobPhase::Succeeded,
-                    Some("isolated trainer worker completed".to_string()),
-                );
-            } else {
-                let _ = self.store.transition(
-                    &done.job_id,
-                    JobPhase::Failed,
-                    Some(format!("trainer worker exited with {exit_status}")),
-                );
-            }
-        }
-    }
-
     /// Preempt any running GPU trainer worker, reclaiming 100% of VRAM and CUDA context.
     pub async fn preempt_active(&self, reason: &str) -> Option<JobId> {
+        self.reap_finished_if_any().await;
         let worker = {
             let mut guard = self.inner.lock().await;
+            if let Some((job_id, exit_status)) = Self::take_finished_locked(&mut guard) {
+                drop(guard);
+                let (phase, detail) = if exit_status.success() {
+                    (
+                        JobPhase::Succeeded,
+                        "isolated trainer worker completed".to_string(),
+                    )
+                } else {
+                    (
+                        JobPhase::Failed,
+                        format!("trainer worker exited with {exit_status}"),
+                    )
+                };
+                self.persist_transition(job_id, phase, detail).await;
+                return None;
+            }
             let w = guard.running.take()?;
             guard.preemptions_total += 1;
             w
         };
         reap_process_group(worker.pid, worker.child).await;
-        let _ = self.store.transition(
-            &worker.job_id,
+        self.persist_transition(
+            worker.job_id.clone(),
             JobPhase::Preempted,
-            Some(reason.to_string()),
-        );
+            reason.to_string(),
+        )
+        .await;
         Some(worker.job_id)
     }
 
@@ -281,8 +328,12 @@ impl TrainerSupervisor {
     ///
     /// Returns [`SupervisorError`] if the job does not exist or is already terminal.
     pub async fn cancel(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
+        self.reap_finished_if_any().await;
         let active_match = {
             let mut guard = self.inner.lock().await;
+            if guard.admitting.as_ref() == Some(id) {
+                guard.cancel_admitting = true;
+            }
             if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
                 guard.running.take()
             } else {
@@ -292,11 +343,23 @@ impl TrainerSupervisor {
         if let Some(worker) = active_match {
             reap_process_group(worker.pid, worker.child).await;
         }
-        Ok(self.store.transition(
-            id,
-            JobPhase::Cancelled,
-            Some("cancelled by operator".to_string()),
-        )?)
+        let store = self.store.clone();
+        let id_cloned = id.clone();
+        let rec = tokio::task::spawn_blocking(move || {
+            store.transition(
+                &id_cloned,
+                JobPhase::Cancelled,
+                Some("cancelled by operator".to_string()),
+            )
+        })
+        .await
+        .map_err(|err| {
+            SupervisorError::Job(JobError::Io {
+                path: id.to_string(),
+                source: std::io::Error::other(err.to_string()),
+            })
+        })??;
+        Ok(rec)
     }
 
     /// Reap any active worker during plugin/CLI shutdown.
@@ -363,10 +426,9 @@ impl TrainerSupervisor {
     ///
     /// Returns [`SupervisorError`] if local inference is active, another job is running, or worker spawn fails.
     pub async fn start_job(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
+        self.reap_finished_if_any().await;
         {
             let mut guard = self.inner.lock().await;
-            self.poll_finished_locked(&mut guard);
-
             if guard.preempt_policy == PreemptPolicy::PreemptOnInference
                 && !guard.active_inferences.is_empty()
             {
@@ -385,17 +447,24 @@ impl TrainerSupervisor {
                 });
             }
             guard.admitting = Some(id.clone());
+            guard.cancel_admitting = false;
         }
+
+        let clear_admitting = || async {
+            let mut g = self.inner.lock().await;
+            g.admitting = None;
+            g.cancel_admitting = false;
+        };
 
         let record = match self.store.load(id) {
             Ok(rec) => rec,
             Err(err) => {
-                self.inner.lock().await.admitting = None;
+                clear_admitting().await;
                 return Err(SupervisorError::Job(err));
             }
         };
         if !matches!(record.phase, JobPhase::Planned | JobPhase::Preempted) {
-            self.inner.lock().await.admitting = None;
+            clear_admitting().await;
             return Err(SupervisorError::InvalidStartPhase {
                 id: record.id,
                 phase: record.phase,
@@ -405,46 +474,101 @@ impl TrainerSupervisor {
         let (pid, child) = match self.spawn_isolated_worker(&record).await {
             Ok(pair) => pair,
             Err(err) => {
-                self.inner.lock().await.admitting = None;
+                clear_admitting().await;
                 return Err(err);
             }
         };
 
-        let raced_reap = {
-            let mut guard = self.inner.lock().await;
-            guard.admitting = None;
-            if guard.preempt_policy == PreemptPolicy::PreemptOnInference
-                && !guard.active_inferences.is_empty()
-            {
-                guard.preemptions_total += 1;
-                Some((guard.active_inferences.len(), child))
-            } else {
-                guard.running = Some(RunningWorker {
-                    job_id: record.id.clone(),
-                    pid,
-                    child,
-                });
-                None
+        // Transition durable state while `admitting` still serializes competing starts.
+        let store = self.store.clone();
+        let rec_id = record.id.clone();
+        let updated_res = tokio::task::spawn_blocking(move || {
+            store.transition(
+                &rec_id,
+                JobPhase::RunningSft,
+                Some(format!("spawned isolated worker pid={pid:?}")),
+            )
+        })
+        .await;
+
+        let updated = match updated_res {
+            Ok(Ok(u)) => u,
+            Ok(Err(err)) => {
+                reap_process_group(pid, child).await;
+                clear_admitting().await;
+                return Err(SupervisorError::Job(err));
+            }
+            Err(join_err) => {
+                reap_process_group(pid, child).await;
+                clear_admitting().await;
+                return Err(SupervisorError::Job(JobError::Io {
+                    path: record.id.to_string(),
+                    source: std::io::Error::other(join_err.to_string()),
+                }));
             }
         };
 
-        if let Some((active_inferences, raced_child)) = raced_reap {
-            reap_process_group(pid, raced_child).await;
-            let _ = self.store.transition(
-                &record.id,
-                JobPhase::Preempted,
-                Some("preempted immediately for concurrent local inference".to_string()),
-            );
-            return Err(SupervisorError::AdmissionDenied { active_inferences });
-        }
-
-        let updated = self.store.transition(
-            &record.id,
-            JobPhase::RunningSft,
-            Some(format!("spawned isolated worker pid={pid:?}")),
-        )?;
-        Ok(updated)
+        self.publish_or_abort_admitted(record.id, pid, child, updated)
+            .await
     }
+
+    async fn publish_or_abort_admitted(
+        &self,
+        job_id: JobId,
+        pid: Option<u32>,
+        child: Child,
+        updated: JobRecord,
+    ) -> Result<JobRecord, SupervisorError> {
+        let outcome = {
+            let mut guard = self.inner.lock().await;
+            let was_cancelled = guard.cancel_admitting;
+            guard.admitting = None;
+            guard.cancel_admitting = false;
+            if was_cancelled {
+                AdmitOutcome::Cancelled(child)
+            } else if guard.preempt_policy == PreemptPolicy::PreemptOnInference
+                && !guard.active_inferences.is_empty()
+            {
+                guard.preemptions_total += 1;
+                AdmitOutcome::Preempted(guard.active_inferences.len(), child)
+            } else {
+                guard.running = Some(RunningWorker {
+                    job_id: job_id.clone(),
+                    pid,
+                    child,
+                });
+                AdmitOutcome::Published
+            }
+        };
+
+        match outcome {
+            AdmitOutcome::Published => Ok(updated),
+            AdmitOutcome::Cancelled(raced_child) => {
+                reap_process_group(pid, raced_child).await;
+                Err(SupervisorError::Job(JobError::InvalidTransition {
+                    id: job_id,
+                    from: JobPhase::Cancelled,
+                    to: JobPhase::RunningSft,
+                }))
+            }
+            AdmitOutcome::Preempted(active_inferences, raced_child) => {
+                reap_process_group(pid, raced_child).await;
+                self.persist_transition(
+                    job_id,
+                    JobPhase::Preempted,
+                    "preempted immediately for concurrent local inference".to_string(),
+                )
+                .await;
+                Err(SupervisorError::AdmissionDenied { active_inferences })
+            }
+        }
+    }
+}
+
+enum AdmitOutcome {
+    Published,
+    Cancelled(Child),
+    Preempted(usize, Child),
 }
 
 async fn reap_process_group(pid: Option<u32>, mut child: Child) {

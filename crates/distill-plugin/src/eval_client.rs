@@ -1,6 +1,7 @@
 //! `OpenAI`-compatible live endpoint evaluator (`mesh-distill grade`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use distill_core::{SchemaError, Split, build_task_messages, load_tasks};
 use distill_verify::{EvalReport, grade_task, summarize_results};
 use serde_json::{Value, json};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Errors produced while evaluating a live `OpenAI`-compatible HTTP endpoint.
 #[derive(Debug, Error)]
@@ -16,6 +18,19 @@ pub enum EvalClientError {
     /// Base URL did not start with `http://` or `https://`.
     #[error("unsupported base URL (expected http:// or https://): {0}")]
     InvalidUrl(String),
+    /// Refused to transmit a bearer API key over cleartext `http://` to a non-loopback host.
+    #[error("refusing to send bearer API key over cleartext http:// to non-loopback URL: {0}")]
+    InsecureApiKeyUrl(String),
+    /// Endpoint returned a 200 payload missing `choices[0].message.content`.
+    #[error("malformed chat completion response from {endpoint} for task {task_id}: {detail}")]
+    MalformedResponse {
+        /// Target `/chat/completions` URL.
+        endpoint: String,
+        /// Benchmark task ID being evaluated.
+        task_id: String,
+        /// Diagnostic detail.
+        detail: String,
+    },
     /// Task suite failed to load or parse.
     #[error("failed to load tasks: {0}")]
     Schema(#[from] SchemaError),
@@ -66,10 +81,20 @@ pub struct GradeEndpointOptions<'a> {
     pub api_key: Option<&'a str>,
 }
 
-fn validate_http_url(url: &str) -> Result<String, EvalClientError> {
+fn is_loopback_http(url: &str) -> bool {
+    !url.contains('@')
+        && (url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]"))
+}
+
+fn validate_http_url(url: &str, has_api_key: bool) -> Result<String, EvalClientError> {
     let trimmed = url.trim().trim_end_matches('/');
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(EvalClientError::InvalidUrl(url.to_string()));
+    }
+    if has_api_key && trimmed.starts_with("http://") && !is_loopback_http(trimmed) {
+        return Err(EvalClientError::InsecureApiKeyUrl(trimmed.to_string()));
     }
     Ok(trimmed.to_string())
 }
@@ -80,7 +105,7 @@ fn validate_http_url(url: &str) -> Result<String, EvalClientError> {
 ///
 /// Returns [`EvalClientError`] if the URL is invalid, tasks cannot be loaded, or an HTTP call fails.
 pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, EvalClientError> {
-    let base = validate_http_url(opts.base_url)?;
+    let base = validate_http_url(opts.base_url, opts.api_key.is_some())?;
     let endpoint = format!("{base}/chat/completions");
     let tasks = load_tasks(opts.tasks_path, opts.splits)?;
     if tasks.is_empty() {
@@ -95,6 +120,7 @@ pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, 
     let agent: ureq::Agent = agent_cfg.into();
 
     let mut results = Vec::with_capacity(tasks.len());
+    let mut reported_model: Option<String> = None;
     for task in &tasks {
         let messages = build_task_messages(task);
         let payload = json!({
@@ -130,25 +156,43 @@ pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, 
         let body: Value = serde_json::from_str(&raw_body)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let content = body
+        if reported_model.is_none() {
+            reported_model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        let Some(content) = body
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|c| c.first())
             .and_then(|c0| c0.get("message"))
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
-            .unwrap_or_default();
+        else {
+            return Err(EvalClientError::MalformedResponse {
+                endpoint,
+                task_id: task.id.clone(),
+                detail: "missing string choices[0].message.content".to_string(),
+            });
+        };
 
         let mut graded = grade_task(task, content);
         graded.elapsed_ms = (elapsed_ms * 10.0).round() / 10.0;
         results.push(graded);
     }
 
+    let model_sha256 = Path::new(opts.model)
+        .is_file()
+        .then(|| distill_core::sha256_file(Path::new(opts.model)).ok())
+        .flatten();
     let summary = summarize_results(&results);
     Ok(EvalReport {
-        model: opts.model.to_string(),
+        model: reported_model.unwrap_or_else(|| opts.model.to_string()),
         base_url: Some(base),
         tasks_file: Some(opts.tasks_path.display().to_string()),
+        model_sha256,
         summary,
         results,
     })
@@ -164,18 +208,48 @@ pub fn write_eval_report(
     out_path: impl AsRef<Path>,
 ) -> Result<(), EvalClientError> {
     let out_path = out_path.as_ref();
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| EvalClientError::Io {
-            path: parent.display().to_string(),
-            source,
-        })?;
-    }
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| EvalClientError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
+    let tmp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        out_path.file_name().map_or_else(
+            || "report.json".to_string(),
+            |n| n.to_string_lossy().into_owned()
+        ),
+        Uuid::new_v4()
+    ));
     let mut bytes = serde_json::to_vec_pretty(report)?;
     bytes.push(b'\n');
-    fs::write(out_path, bytes).map_err(|source| EvalClientError::Io {
-        path: out_path.display().to_string(),
-        source,
-    })
+
+    let write_and_sync = || -> Result<(), std::io::Error> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(source) = write_and_sync() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(EvalClientError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
+    }
+    fs::rename(&tmp_path, out_path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        EvalClientError::Io {
+            path: out_path.display().to_string(),
+            source,
+        }
+    })?;
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }

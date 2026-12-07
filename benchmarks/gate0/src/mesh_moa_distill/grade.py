@@ -214,6 +214,15 @@ def grade_task(task: dict[str, Any], raw_output: str) -> dict[str, Any]:
 
 def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    regex_fields = (
+        "answer_any",
+        "answer_forbidden",
+        "diagnosis_any",
+        "diagnosis_forbidden",
+        "fix_any",
+        "fix_forbidden",
+    )
     with path.open("r", encoding="utf-8") as fh:
         for line_no, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
@@ -222,6 +231,20 @@ def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any
             task = json.loads(line)
             if "id" not in task or "split" not in task or "prompt" not in task:
                 raise ValueError(f"{path}:{line_no}: missing required task metadata")
+            task_id = str(task["id"]).strip()
+            if not task_id or not str(task["prompt"]).strip():
+                raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty")
+            if task_id in seen_ids:
+                raise ValueError(f"{path}:{line_no}: duplicate task id {task_id!r}")
+            seen_ids.add(task_id)
+            for field in regex_fields:
+                for pat in task.get(field, []) or []:
+                    try:
+                        re.compile(str(pat), re.IGNORECASE)
+                    except re.error as exc:
+                        raise ValueError(
+                            f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
+                        ) from exc
             if splits is None or task["split"] in splits:
                 tasks.append(task)
     return tasks
@@ -295,13 +318,16 @@ def evaluate_go_no_go(
         a_eval.get("escalation_rate_pct", 0.0) - b_eval.get("escalation_rate_pct", 0.0), 1
     )
 
+    has_eval = int(b_eval.get("count", 0)) > 0 and int(a_eval.get("count", 0)) > 0
     gates = {
-        "reasoning_gain": reasoning_delta >= GO_NO_GO_THRESHOLDS["min_eval_reasoning_delta"],
-        "strict_pass_gain": strict_pass_delta
-        >= GO_NO_GO_THRESHOLDS["min_eval_strict_pass_pp_delta"],
-        "no_control_regression": control_delta
-        >= GO_NO_GO_THRESHOLDS["min_control_strict_pass_pp_delta"],
-        "no_grounding_regression": grounding_delta <= 0.0,
+        "reasoning_gain": has_eval
+        and reasoning_delta >= GO_NO_GO_THRESHOLDS["min_eval_reasoning_delta"],
+        "strict_pass_gain": has_eval
+        and strict_pass_delta >= GO_NO_GO_THRESHOLDS["min_eval_strict_pass_pp_delta"],
+        "no_control_regression": int(b_ctrl.get("count", 0)) > 0
+        and int(a_ctrl.get("count", 0)) > 0
+        and control_delta >= GO_NO_GO_THRESHOLDS["min_control_strict_pass_pp_delta"],
+        "no_grounding_regression": has_eval and grounding_delta <= 0.0,
     }
     decision = "GO" if all(gates.values()) else "NO-GO"
     return {
@@ -348,8 +374,14 @@ def chat_completion(
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
         body = json.loads(resp.read().decode("utf-8"))
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    content = body["choices"][0]["message"].get("content") or ""
-    return content, elapsed_ms
+    choices = body.get("choices")
+    msg = (
+        choices[0].get("message")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+        else None
+    )
+    content = (msg.get("content") if isinstance(msg, dict) else None) or ""
+    return str(content), elapsed_ms
 
 
 def format_comparison(base_path: Path, after_path: Path, teacher_path: Path | None = None) -> str:
@@ -449,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
             graded = grade_task(task, content)
             graded["elapsed_ms"] = round(elapsed_ms, 1)
             graded["raw_output"] = content
-        except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
             empty_checks: dict[str, Any] = {}
             graded = {
                 "task_id": task["id"],
@@ -462,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
                 "should_escalate": True,
                 "checks": empty_checks,
                 "reasons": [f"request error: {exc}"],
+                "request_error": True,
                 "elapsed_ms": 0.0,
                 "raw_output": "",
             }

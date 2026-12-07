@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -287,8 +287,12 @@ where
                 if cand.text != final_content && cand.verdict.score >= min_score {
                     final_content = cand.text;
                     selected_source = "final_canonicalized".to_string();
+                    cand.verdict
+                } else if cand.text == final_content {
+                    cand.verdict
+                } else {
+                    evaluate_fn(task, &final_content)
                 }
-                cand.verdict
             } else {
                 evaluate_fn(task, &final_content)
             };
@@ -374,6 +378,9 @@ where
                 .unwrap_or_default(),
         );
         if draft_text.is_empty() || draft_text == chosen_text {
+            continue;
+        }
+        if canonicalize_verified_exec(task, &draft_text, evaluate_fn).text == chosen_text {
             continue;
         }
         let dg = evaluate_fn(task, &draft_text);
@@ -531,7 +538,13 @@ impl PrepAccumulator {
         }
 
         let norm = normalize_prompt(&user_prompt);
-        if blocked_prompts.contains(&norm) {
+        let has_blocked_turn = raw_messages.iter().any(|m| {
+            m.as_object()
+                .and_then(|o| o.get("content"))
+                .and_then(Value::as_str)
+                .is_some_and(|c| blocked_prompts.contains(&normalize_prompt(c)))
+        });
+        if has_blocked_turn || blocked_prompts.contains(&norm) {
             stats.skipped_eval_or_control_leak += 1;
             return;
         }
@@ -595,26 +608,46 @@ impl PrepAccumulator {
     }
 }
 
-fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), CapturePrepError> {
-    let file = File::create(path).map_err(|source| CapturePrepError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let mut writer = BufWriter::new(file);
-    for row in rows {
-        serde_json::to_writer(&mut writer, row)?;
-        writer
-            .write_all(b"\n")
-            .map_err(|source| CapturePrepError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
+fn write_bytes_atomic(path: &Path, payload: &[u8]) -> Result<(), CapturePrepError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .map_or_else(|| "out".to_string(), |n| n.to_string_lossy().into_owned()),
+        uuid::Uuid::new_v4()
+    ));
+    let write_and_sync = || -> Result<(), std::io::Error> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    if let Err(source) = write_and_sync() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CapturePrepError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
     }
-    writer.flush().map_err(|source| CapturePrepError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    Ok(())
+    fs::rename(&tmp_path, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        CapturePrepError::Io {
+            path: path.display().to_string(),
+            source,
+        }
+    })
+}
+
+fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), CapturePrepError> {
+    let mut buf = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut buf, row)?;
+        buf.push(b'\n');
+    }
+    write_bytes_atomic(path, &buf)
 }
 
 /// Convert raw `#3298` `moa-turns.jsonl` files into leak-checked SFT + DPO datasets.
@@ -647,12 +680,24 @@ where
             path: capture_path.display().to_string(),
             source,
         })?;
-        let reader = BufReader::new(file);
-        for line_res in reader.lines() {
-            let raw_line = line_res.map_err(|source| CapturePrepError::Io {
-                path: capture_path.display().to_string(),
-                source,
-            })?;
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|source| CapturePrepError::Io {
+                    path: capture_path.display().to_string(),
+                    source,
+                })?;
+            if n == 0 {
+                break;
+            }
+            let Ok(raw_line) = std::str::from_utf8(&buf) else {
+                stats.capture_lines_read += 1;
+                stats.skipped_invalid_json += 1;
+                continue;
+            };
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
@@ -706,10 +751,11 @@ where
     let manifest_path = out_dir.join("manifest.json");
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     manifest_bytes.push(b'\n');
-    fs::write(&manifest_path, manifest_bytes).map_err(|source| CapturePrepError::Io {
-        path: manifest_path.display().to_string(),
-        source,
-    })?;
+    write_bytes_atomic(&manifest_path, &manifest_bytes)?;
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(out_dir) {
+        let _ = dir.sync_all();
+    }
 
     Ok(manifest)
 }

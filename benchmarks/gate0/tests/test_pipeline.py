@@ -1007,6 +1007,148 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
             self.assertIn("Stage 2 (`#3298` Draft DPO)", model_card)
             self.assertIn("abc123", model_card)
 
+    def test_security_and_worker_cli_regressions(self) -> None:
+        from mesh_moa_distill import exec_grader, train_lora
+
+        self.assertFalse(exec_grader.canonical_equal(1_740_787_200, 1_740_787_201))
+        self.assertTrue(exec_grader.canonical_equal(1.0, 1.000_000_5))
+
+        sql_task = {
+            "id": "sql-sec",
+            "split": "eval",
+            "task_type": "exec",
+            "exec_kind": "sql",
+            "schema_mode": "plan_first",
+            "prompt": "Replace quoted DELETE",
+            "public_cases": [
+                {
+                    "setup_sql": "CREATE TABLE e(a TEXT); INSERT INTO e VALUES ('a--DELETE');",
+                    "expected": [["a--OK"]],
+                }
+            ],
+            "hidden_cases": [],
+        }
+        wrong_order = exec_grader.grade_exec_response(
+            sql_task,
+            json.dumps(
+                {"kind": "sql", "solution": "SELECT replace(a, 'DELETE', 'OK') FROM e", "plan": "p"}
+            ),
+        )
+        self.assertFalse(wrong_order["checks"]["schema_exact"])
+
+        right_order = exec_grader.grade_exec_response(
+            sql_task,
+            json.dumps(
+                {"kind": "sql", "plan": "p", "solution": "SELECT replace(a, 'DELETE', 'OK') FROM e"}
+            ),
+        )
+        self.assertTrue(right_order["strict_pass"], right_order["reasons"])
+
+        py_task = {
+            "id": "py-sec",
+            "split": "eval",
+            "task_type": "exec",
+            "exec_kind": "python",
+            "schema_mode": "plan_first",
+            "prompt": "Double",
+            "public_cases": [{"input": 21, "expected": 42}],
+            "hidden_cases": [],
+        }
+        forged = exec_grader.grade_exec_response(
+            py_task,
+            json.dumps(
+                {
+                    "kind": "python",
+                    "plan": "p",
+                    "solution": "import json\nprint(json.dumps({'ok': True, 'outputs': []}))\nraise SystemExit(0)\ndef solve(x): return 0",
+                }
+            ),
+        )
+        self.assertFalse(forged["strict_pass"])
+
+        multi_sql = exec_grader.grade_exec_response(
+            sql_task,
+            json.dumps({"kind": "sql", "plan": "p", "solution": "SELECT 1; SELECT 2"}),
+        )
+        self.assertFalse(multi_sql["strict_pass"])
+        self.assertTrue(multi_sql["grounding_violation"])
+
+        empty_exec = exec_grader.grade_exec_response(
+            {
+                "id": "empty-1",
+                "split": "eval",
+                "task_type": "exec",
+                "exec_kind": "sql",
+                "schema_mode": "plan_first",
+                "prompt": "None",
+                "public_cases": [],
+                "hidden_cases": [],
+            },
+            json.dumps({"kind": "sql", "plan": "p", "solution": "SELECT 1"}),
+        )
+        self.assertFalse(empty_exec["strict_pass"])
+        self.assertFalse(empty_exec["checks"]["safe_and_valid"])
+
+        empty_go = evaluate_go_no_go(
+            {"eval": {"count": 0}, "control": {"count": 10, "strict_pass_pct": 100.0}},
+            {
+                "eval": {
+                    "count": 0,
+                    "mean_reasoning_score": 50.0,
+                    "strict_pass_pct": 90.0,
+                    "grounding_violation_pct": 0.0,
+                },
+                "control": {"count": 10, "strict_pass_pct": 100.0},
+            },
+        )
+        self.assertEqual(empty_go["decision"], "NO-GO")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_rx = Path(tmp) / "bad_rx.jsonl"
+            bad_rx.write_text(
+                json.dumps(
+                    {
+                        "id": "c-bad",
+                        "split": "control",
+                        "prompt": "Hi",
+                        "answer_any": ["[unclosed"],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_tasks(bad_rx)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            train_f = Path(tmp) / "train.jsonl"
+            train_f.write_text(
+                json.dumps(
+                    {
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "ok"},
+                        ]
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc = train_lora.main(
+                [
+                    "--model",
+                    "Qwen/Qwen3-4B",
+                    "--train-file",
+                    str(train_f),
+                    "--output-dir",
+                    str(Path(tmp) / "out"),
+                    "--learning-rate",
+                    "7e-5",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

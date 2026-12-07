@@ -90,7 +90,7 @@ struct PrepareOpArgs {
     min_drafts: usize,
     #[serde(default = "default_hundred")]
     min_score: u32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     recover_verified_drafts: bool,
 }
 
@@ -99,9 +99,6 @@ const fn default_two() -> usize {
 }
 const fn default_hundred() -> u32 {
     100
-}
-const fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -390,10 +387,11 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                     spec.max_seq_len = args.max_seq_len;
                     spec.lora_r = args.lora_r;
                     spec.lora_alpha = args.lora_alpha;
-                    let rec = sup
-                        .store()
-                        .plan(spec)
-                        .map_err(|e| PluginError::internal(e.to_string()))?;
+                    let store = sup.store().clone();
+                    let rec = tokio::task::spawn_blocking(move || store.plan(spec))
+                        .await
+                        .map_err(|e| PluginError::internal(format!("plan_job join failed: {e}")))?
+                        .map_err(|e| PluginError::invalid_params(e.to_string()))?;
                     serde_json::to_value(rec).map_err(|e| PluginError::internal(e.to_string()))
                 })
             },

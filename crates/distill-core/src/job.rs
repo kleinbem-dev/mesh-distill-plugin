@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 /// Strongly-typed identifier for a distillation/training job.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct JobId(String);
 
 impl JobId {
@@ -118,6 +119,19 @@ pub enum JobError {
         /// Requested destination phase.
         to: JobPhase,
     },
+    /// Job specification contained invalid or non-finite hyperparameters.
+    #[error("invalid job specification: {0}")]
+    InvalidSpec(String),
+    /// Persisted job record ID did not match its filename.
+    #[error("job record ID mismatch in {path}: expected {expected}, found {found}")]
+    MismatchedId {
+        /// Path of the mismatched JSON record.
+        path: String,
+        /// Expected [`JobId`].
+        expected: JobId,
+        /// Deserialized [`JobId`] inside the file.
+        found: JobId,
+    },
     /// Filesystem read, write, sync, or rename error.
     #[error("job store I/O failed on {path}: {source}")]
     Io {
@@ -127,7 +141,16 @@ pub enum JobError {
         #[source]
         source: std::io::Error,
     },
-    /// Malformed or unserializable job JSON record.
+    /// Malformed job JSON record at a known path.
+    #[error("malformed job record {path}: {source}")]
+    RecordJson {
+        /// Path of the malformed JSON record.
+        path: String,
+        /// Underlying JSON parser error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Unserializable job JSON payload.
     #[error("job JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -271,6 +294,42 @@ impl JobSpec {
             quant_type: Self::DEFAULT_QUANT_TYPE.to_string(),
         }
     }
+
+    /// Validate hyperparameters before persisting a job record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::InvalidSpec`] if any numeric or string parameter is out of range.
+    pub fn validate(&self) -> Result<(), JobError> {
+        if self.base_model.trim().is_empty() {
+            return Err(JobError::InvalidSpec(
+                "base_model cannot be empty".to_string(),
+            ));
+        }
+        if self.quant_type.trim().is_empty() {
+            return Err(JobError::InvalidSpec(
+                "quant_type cannot be empty".to_string(),
+            ));
+        }
+        if self.max_seq_len == 0 || self.lora_r == 0 || self.lora_alpha == 0 || self.sft_epochs == 0
+        {
+            return Err(JobError::InvalidSpec(
+                "max_seq_len, lora_r, lora_alpha, and sft_epochs must be > 0".to_string(),
+            ));
+        }
+        for (name, val) in [
+            ("learning_rate", self.learning_rate),
+            ("dpo_beta", self.dpo_beta),
+            ("dpo_learning_rate", self.dpo_learning_rate),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(JobError::InvalidSpec(format!(
+                    "{name} must be finite and > 0 (got {val})"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Durable job record persisted atomically by [`JobStore`].
@@ -304,6 +363,7 @@ fn now_unix_secs() -> u64 {
 #[derive(Debug, Clone)]
 pub struct JobStore {
     root: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl JobStore {
@@ -318,7 +378,10 @@ impl JobStore {
             path: root.display().to_string(),
             source,
         })?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Directory backing this store.
@@ -337,6 +400,11 @@ impl JobStore {
     ///
     /// Returns [`JobError`] if persistence fails.
     pub fn plan(&self, spec: JobSpec) -> Result<JobRecord, JobError> {
+        spec.validate()?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_unix_secs();
         let record = JobRecord {
             id: JobId::generate(),
@@ -360,7 +428,21 @@ impl JobStore {
     pub fn load(&self, id: &JobId) -> Result<JobRecord, JobError> {
         let path = self.record_path(id);
         match fs::read_to_string(&path) {
-            Ok(raw) => Ok(serde_json::from_str(&raw)?),
+            Ok(raw) => {
+                let rec: JobRecord =
+                    serde_json::from_str(&raw).map_err(|source| JobError::RecordJson {
+                        path: path.display().to_string(),
+                        source,
+                    })?;
+                if &rec.id != id {
+                    return Err(JobError::MismatchedId {
+                        path: path.display().to_string(),
+                        expected: id.clone(),
+                        found: rec.id,
+                    });
+                }
+                Ok(rec)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Err(JobError::NotFound(id.clone()))
             }
@@ -394,7 +476,12 @@ impl JobStore {
                 path: path.display().to_string(),
                 source,
             })?;
-            records.push(serde_json::from_str::<JobRecord>(&raw)?);
+            let rec: JobRecord =
+                serde_json::from_str(&raw).map_err(|source| JobError::RecordJson {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+            records.push(rec);
         }
         records.sort_by(|a, b| {
             a.created_at_unix_secs
@@ -415,6 +502,10 @@ impl JobStore {
         next: JobPhase,
         detail: Option<String>,
     ) -> Result<JobRecord, JobError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut record = self.load(id)?;
         if record.phase.is_terminal() && record.phase != next {
             return Err(JobError::InvalidTransition {
@@ -423,8 +514,8 @@ impl JobStore {
                 to: next,
             });
         }
-        if next == JobPhase::Preempted {
-            record.preempt_count += 1;
+        if next == JobPhase::Preempted && record.phase != JobPhase::Preempted {
+            record.preempt_count = record.preempt_count.saturating_add(1);
         }
         record.phase = next;
         record.updated_at_unix_secs = now_unix_secs();
@@ -433,12 +524,13 @@ impl JobStore {
         Ok(record)
     }
 
-    /// Persist `record` atomically via temporary sibling file, `sync_all`, and rename.
+    /// Persist `record` atomically via temporary sibling file, `sync_all`, rename, and directory sync.
     ///
     /// # Errors
     ///
-    /// Returns [`JobError`] if serialization, sync, or rename fails.
+    /// Returns [`JobError`] if validation, serialization, sync, or rename fails.
     pub fn save_atomic(&self, record: &JobRecord) -> Result<(), JobError> {
+        record.spec.validate()?;
         let dest = self.record_path(&record.id);
         let tmp = self
             .root
@@ -446,24 +538,31 @@ impl JobStore {
         let mut payload = serde_json::to_vec_pretty(record)?;
         payload.push(b'\n');
 
-        let mut file = File::create(&tmp).map_err(|source| JobError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
-        file.write_all(&payload).map_err(|source| JobError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| JobError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
-        drop(file);
+        let write_and_sync = || -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        };
+        if let Err(source) = write_and_sync() {
+            let _ = fs::remove_file(&tmp);
+            return Err(JobError::Io {
+                path: tmp.display().to_string(),
+                source,
+            });
+        }
 
-        fs::rename(&tmp, &dest).map_err(|source| JobError::Io {
-            path: dest.display().to_string(),
-            source,
+        fs::rename(&tmp, &dest).map_err(|source| {
+            let _ = fs::remove_file(&tmp);
+            JobError::Io {
+                path: dest.display().to_string(),
+                source,
+            }
         })?;
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(&self.root) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
