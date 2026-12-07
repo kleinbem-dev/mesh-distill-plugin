@@ -157,7 +157,7 @@ pretty_name: Mesh-LLM MoA Distillation Dataset (Gate 0)
 
 # {repo_id}
 
-Verified Mixture-of-Agents committee turns captured via `MESH_MOA_CAPTURE_PATH` ([Mesh-LLM/mesh-llm#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298)) for the bounded local distillation experiment in [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) and [kleinbem-dev/mesh-moa-distill](https://github.com/kleinbem-dev/mesh-moa-distill).
+Verified Mixture-of-Agents committee turns captured via `MESH_MOA_CAPTURE_PATH` ([Mesh-LLM/mesh-llm#3298](https://github.com/Mesh-LLM/mesh-llm/pull/3298)) for the bounded local distillation experiment in [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) and [kleinbem/mesh-distill-plugin](https://github.com/kleinbem/mesh-distill-plugin).
 
 ## Contents
 
@@ -307,7 +307,7 @@ tags:
 
 # {repo_id}
 
-Bounded local MoA distillation artifact trained from verified committee turns in [`{dataset_repo_id}`](https://huggingface.co/datasets/{dataset_repo_id}) for [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) and [#1923](https://github.com/Mesh-LLM/mesh-llm/issues/1923) using [kleinbem-dev/mesh-moa-distill](https://github.com/kleinbem-dev/mesh-moa-distill).
+Bounded local MoA distillation artifact trained from verified committee turns in [`{dataset_repo_id}`](https://huggingface.co/datasets/{dataset_repo_id}) for [Mesh-LLM/mesh-llm#2575](https://github.com/Mesh-LLM/mesh-llm/issues/2575) and [#1923](https://github.com/Mesh-LLM/mesh-llm/issues/1923) using [kleinbem/mesh-distill-plugin](https://github.com/kleinbem/mesh-distill-plugin).
 
 {export_blurb}
 
