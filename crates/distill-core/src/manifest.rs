@@ -60,10 +60,11 @@ fn walk_hash(
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
+        let ft = entry.file_type()?;
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             walk_hash(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)

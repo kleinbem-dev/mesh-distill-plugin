@@ -27,29 +27,41 @@ pub struct PluginArgs {
     /// Directory storing atomic restart-safe job JSON records.
     #[arg(
         long,
+        global = true,
         env = "MESH_DISTILL_JOBS_DIR",
         default_value = ".mesh-distill/jobs"
     )]
     pub jobs_dir: PathBuf,
 
     /// Python interpreter used for isolated `QLoRA`/DPO GPU worker subprocesses.
-    #[arg(long, env = "MESH_DISTILL_WORKER_PYTHON", default_value = "python3")]
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_WORKER_PYTHON",
+        default_value = "python3"
+    )]
     pub worker_python: PathBuf,
 
     /// Path to the isolated GPU worker script (`workers/cuda-qlora/worker.py`).
     #[arg(
         long,
+        global = true,
         env = "MESH_DISTILL_WORKER_SCRIPT",
         default_value = "workers/cuda-qlora/worker.py"
     )]
     pub worker_script: PathBuf,
 
     /// Path to `mesh-llm` binary for preflight checks.
-    #[arg(long, env = "MESH_DISTILL_MESH_BIN", default_value = "mesh-llm")]
+    #[arg(
+        long,
+        global = true,
+        env = "MESH_DISTILL_MESH_BIN",
+        default_value = "mesh-llm"
+    )]
     pub mesh_llm: String,
 
     /// Disable automatic GPU worker preemption on incoming local inference.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub no_preempt: bool,
 }
 
@@ -60,11 +72,7 @@ pub enum Command {
     Manifest,
 
     /// Run as a Mesh-LLM v3 plugin over host IPC.
-    Plugin {
-        /// Plugin runtime configuration.
-        #[command(flatten)]
-        args: PluginArgs,
-    },
+    Plugin,
 
     /// Probe host RAM, GPU/Jetson unified memory, INA3221 power rail, and distillation tools.
     Check {
@@ -95,7 +103,11 @@ pub enum Command {
         #[arg(long, default_value_t = 2)]
         min_drafts: usize,
         /// Minimum deterministic rubric score required (`0..=100`).
-        #[arg(long, default_value_t = 100)]
+        #[arg(
+            long,
+            default_value_t = 100,
+            value_parser = clap::value_parser!(u32).range(0..=100)
+        )]
         min_score: u32,
         /// Skip deterministic task grading (`VerificationMode::Unfiltered`).
         #[arg(long)]
@@ -113,6 +125,9 @@ pub enum Command {
         /// Model name sent in `/chat/completions` requests.
         #[arg(long)]
         model: String,
+        /// Optional local GGUF file served by the endpoint (records `model_sha256` for verified promotion).
+        #[arg(long)]
+        model_gguf: Option<PathBuf>,
         /// Benchmark task JSONL path.
         #[arg(long, default_value = "benchmarks/gate0/prompts/fleet_sql_tasks.jsonl")]
         tasks: PathBuf,
@@ -123,10 +138,14 @@ pub enum Command {
         #[arg(long, default_value_t = 1024)]
         max_tokens: u32,
         /// Per-request HTTP timeout in seconds.
-        #[arg(long, default_value_t = 180)]
+        #[arg(
+            long,
+            default_value_t = 180,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
         timeout_secs: u64,
         /// Optional bearer token for remote endpoints.
-        #[arg(long, env = "OPENAI_API_KEY")]
+        #[arg(long, env = "MESH_DISTILL_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
         /// Output JSON report path.
         #[arg(long)]
@@ -180,6 +199,9 @@ pub enum Command {
         /// Directory holding `active.json` promotion state.
         #[arg(long, default_value = ".mesh-distill/promoted")]
         slot_dir: PathBuf,
+        /// Allow promoting when `tuned_report` does not carry a `model_sha256` digest.
+        #[arg(long)]
+        allow_unverified_digest: bool,
     },
 
     /// Atomically roll back `slot_dir/active.json` to the previous verified GGUF.

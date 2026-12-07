@@ -137,9 +137,21 @@ def run_dpo_training(
     train_out = trainer.train()
     wall_s = round(time.monotonic() - t0, 2)
 
+    import os
+    import shutil
+
     adapter_dir = output_dir / "adapter"
-    trainer.save_model(str(adapter_dir))
-    tokenizer.save_pretrained(str(adapter_dir))
+    tmp_adapter = output_dir / f".adapter.{os.getpid()}.tmp"
+    if tmp_adapter.exists():
+        shutil.rmtree(tmp_adapter)
+    trainer.save_model(str(tmp_adapter))
+    tokenizer.save_pretrained(str(tmp_adapter))
+    (tmp_adapter / "adapter_complete.json").write_text(
+        json.dumps({"stage": "dpo", "complete": True}) + "\n", encoding="utf-8"
+    )
+    if adapter_dir.exists():
+        shutil.rmtree(adapter_dir)
+    tmp_adapter.replace(adapter_dir)
 
     telemetry = {
         "base_model": base_model,
@@ -172,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dpo-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--beta", type=float, default=0.1)
-    parser.add_argument("--lr", type=float, default=1.5e-5)
+    parser.add_argument("--lr", "--learning-rate", dest="lr", type=float, default=1.5e-5)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=8)

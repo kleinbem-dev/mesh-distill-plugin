@@ -18,6 +18,14 @@ fn strict_vs_fence_wrapped_json_is_distinguished() {
     let wrapped =
         parse_strict_json_object("```json\n{\"kind\":\"sql\",\"solution\":\"SELECT 1\"}\n```");
     assert!(matches!(wrapped, ParseJsonOutcome::WrappedObject { .. }));
+
+    let prose_with_braces = parse_strict_json_object(
+        "Inspect {host} and {role} fields:\n```json\n{\"kind\":\"jq\",\"plan\":\"p\",\"solution\":\".host\"}\n```\nDone.",
+    );
+    assert!(matches!(
+        prose_with_braces,
+        ParseJsonOutcome::WrappedObject { .. }
+    ));
 }
 
 fn write_sample_fixture_files(tasks_path: &std::path::Path, capture_path: &std::path::Path) {
@@ -117,6 +125,13 @@ fn prepare_recovers_verified_drafts_mines_dpo_and_blocks_leaks() {
     assert_eq!(manifest.stats.kept_dpo_pairs, 1);
     assert_eq!(manifest.stats.skipped_eval_or_control_leak, 1);
     assert_eq!(manifest.capture_files, vec!["moa-turns.jsonl"]);
+
+    let dpo_jsonl = fs::read_to_string(out_dir.join("train_dpo.jsonl")).unwrap();
+    let dpo_row: serde_json::Value = serde_json::from_str(dpo_jsonl.trim()).unwrap();
+    assert_eq!(
+        dpo_row["rejected_model"], "qwen-14b",
+        "winning fenced draft must not be selected as its own DPO rejected pair"
+    );
 }
 
 #[test]
@@ -147,4 +162,61 @@ fn job_store_persists_atomically_and_blocks_terminal_reentry() {
         .transition(&rec.id, JobPhase::RunningSft, None)
         .unwrap_err();
     assert!(matches!(err, JobError::InvalidTransition { .. }));
+
+    assert!(
+        serde_json::from_str::<distill_core::JobId>(r#""../../escape""#).is_err(),
+        "JobId serde deserialization must reject path traversal"
+    );
+
+    let mut nan_spec = JobSpec::new(
+        "Qwen/Qwen3-4B".to_string(),
+        dir.path().join("train_sft.jsonl"),
+        dir.path().join("out"),
+    );
+    nan_spec.learning_rate = f64::NAN;
+    assert!(matches!(
+        store.plan(nan_spec),
+        Err(JobError::InvalidSpec(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn hash_directory_skips_symlinks_and_avoids_cycles() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path().join("bundle");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("real.txt"), b"hello").unwrap();
+    let secret = dir.path().join("outside.txt");
+    fs::write(&secret, b"secret").unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("leak.txt")).unwrap();
+    std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+
+    let hashes = distill_core::hash_directory(&root).unwrap();
+    assert_eq!(hashes.len(), 1);
+    assert!(hashes.contains_key("real.txt"));
+}
+
+#[test]
+fn load_tasks_rejects_invalid_rubric_regex_and_duplicate_task_ids() {
+    let dir = tempdir().expect("tempdir");
+    let bad_regex_path = dir.path().join("bad_regex.jsonl");
+    fs::write(
+        &bad_regex_path,
+        r#"{"id":"c-1","split":"control","prompt":"Hello","answer_any":["[unclosed"]}"#,
+    )
+    .unwrap();
+    assert!(distill_core::load_tasks(&bad_regex_path, &[]).is_err());
+
+    let dup_id_path = dir.path().join("dup.jsonl");
+    fs::write(
+        &dup_id_path,
+        concat!(
+            r#"{"id":"dup-1","split":"train","task_type":"exec","exec_kind":"jq","prompt":"A"}"#,
+            "\n",
+            r#"{"id":"dup-1","split":"eval","task_type":"exec","exec_kind":"jq","prompt":"B"}"#,
+        ),
+    )
+    .unwrap();
+    assert!(distill_core::load_tasks(&dup_id_path, &[]).is_err());
 }

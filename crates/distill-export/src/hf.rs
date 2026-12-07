@@ -38,14 +38,17 @@ fn bytes_to_gib(bytes: u64) -> f64 {
     bytes as f64 / 1_073_741_824.0
 }
 
+fn basename_str_cross_os(s: &str) -> &str {
+    s.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(s)
+}
+
 fn basename_value(v: &Value) -> Value {
     if let Some(s) = v.as_str()
         && (s.contains('/') || s.contains('\\'))
     {
-        let name = Path::new(s)
-            .file_name()
-            .map_or_else(|| s.to_string(), |n| n.to_string_lossy().into_owned());
-        return Value::String(name);
+        return Value::String(basename_str_cross_os(s).to_string());
     }
     v.clone()
 }
@@ -107,8 +110,7 @@ fn verify_jsonl_no_leaks(
         let row: Value = serde_json::from_str(trimmed)?;
         if let Some(msgs) = row.get(messages_key).and_then(Value::as_array) {
             for msg in msgs {
-                if msg.get("role").and_then(Value::as_str) == Some("user")
-                    && let Some(content) = msg.get("content").and_then(Value::as_str)
+                if let Some(content) = msg.get("content").and_then(Value::as_str)
                     && blocked.contains(&normalize_prompt(content))
                 {
                     return Err(ExportError::PromptLeak {
@@ -358,6 +360,25 @@ fn render_dataset_card(
             format!("\n## Capture Provenance\n\n{note}\n")
         });
 
+    let mut quick_load_lines = Vec::new();
+    if counts.has_sft {
+        quick_load_lines.push(format!(
+            "sft = load_dataset(\"{}\", \"sft\", split=\"train\")",
+            spec.repo_id
+        ));
+    }
+    if counts.has_dpo {
+        quick_load_lines.push(format!(
+            "dpo = load_dataset(\"{}\", \"dpo\", split=\"train\")",
+            spec.repo_id
+        ));
+    }
+    quick_load_lines.push(format!(
+        "provenance = load_dataset(\"{}\", \"provenance\", split=\"train\")",
+        spec.repo_id
+    ));
+    let quick_load = quick_load_lines.join("\n");
+
     format!(
         r#"---
 pretty_name: "Mesh-LLM MoA Distillation Dataset & Edge SQL Benchmark (Gate 0)"
@@ -385,9 +406,7 @@ Execution-verified Mixture-of-Agents (`MoA`) committee turns, `#3298` worker-dra
 ```python
 from datasets import load_dataset
 
-sft = load_dataset("{repo_id}", "sft", split="train")
-dpo = load_dataset("{repo_id}", "dpo", split="train")
-provenance = load_dataset("{repo_id}", "provenance", split="train")
+{quick_load}
 ```
 
 ## Configurations & Raw Files
@@ -452,6 +471,9 @@ pub fn stage_dataset_repo(spec: &DatasetStageSpec) -> Result<PathBuf, ExportErro
         .collect();
 
     let train_count = verify_jsonl_no_leaks(&provenance_path, "messages", &blocked)?;
+    if sft_path.is_file() {
+        let _ = verify_jsonl_no_leaks(&sft_path, "messages", &blocked)?;
+    }
     let dpo_count = if dpo_path.is_file() {
         verify_jsonl_no_leaks(&dpo_path, "prompt_messages", &blocked)?
     } else {
@@ -581,16 +603,64 @@ fn load_eval_report(path: &Path) -> Result<EvalReport, ExportError> {
     Ok(serde_json::from_str(&raw)?)
 }
 
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        if after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            "[::1]"
+        } else {
+            return false;
+        }
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn is_filesystem_model_path(model: &str) -> bool {
+    if model.starts_with("local-gguf/") {
+        return false;
+    }
+    if model.contains('\\')
+        || model.contains(':')
+        || model.starts_with('/')
+        || model.starts_with("./")
+        || model.starts_with("../")
+        || model.starts_with('~')
+    {
+        return true;
+    }
+    std::path::Path::new(model)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        && model.contains('/')
+}
+
 fn write_sanitized_eval_report(report: &EvalReport, dest: &Path) -> Result<(), ExportError> {
     let mut clean = report.clone();
-    clean.tasks_file = clean.tasks_file.map(|tf| {
-        Path::new(&tf)
-            .file_name()
-            .map_or_else(|| tf.clone(), |n| n.to_string_lossy().into_owned())
-    });
+    if is_filesystem_model_path(&clean.model) {
+        clean.model = basename_str_cross_os(&clean.model).to_string();
+    }
+    clean.tasks_file = clean
+        .tasks_file
+        .map(|tf| basename_str_cross_os(&tf).to_string());
     if let Some(url) = &clean.base_url
-        && !url.contains("127.0.0.1")
-        && !url.contains("localhost")
+        && !is_loopback_http_url(url)
     {
         clean.base_url = Some("http://127.0.0.1/v1".to_string());
     }
@@ -684,13 +754,21 @@ fn copy_safe_adapter_files(spec: &ModelStageSpec) -> Result<Vec<&'static str>, E
         && ad_src.is_dir()
     {
         let ad_dst = spec.out_dir.join("adapter");
+        if ad_dst.exists() {
+            fs::remove_dir_all(&ad_dst).map_err(|source| ExportError::Io {
+                path: ad_dst.display().to_string(),
+                source,
+            })?;
+        }
         fs::create_dir_all(&ad_dst).map_err(|source| ExportError::Io {
             path: ad_dst.display().to_string(),
             source,
         })?;
         for &name in SAFE_ADAPTER_FILES {
             let candidate = ad_src.join(name);
-            if candidate.is_file() {
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.file_type().is_file()
+            {
                 fs::copy(&candidate, ad_dst.join(name)).map_err(|source| ExportError::Io {
                     path: candidate.display().to_string(),
                     source,
@@ -706,10 +784,16 @@ fn render_model_index_yaml(spec: &ModelStageSpec, tuned: &EvalReport) -> String 
     let Some(eval_s) = tuned.summary.get("eval") else {
         return String::new();
     };
-    let ctrl_pct = tuned
+    let ctrl_metric = tuned
         .summary
         .get("control")
-        .map_or(100.0, |c| c.strict_pass_pct);
+        .filter(|c| c.count > 0)
+        .map_or_else(String::new, |c| {
+            format!(
+                "          - name: Control Retention (%)\n            type: accuracy\n            value: {:.1}\n",
+                c.strict_pass_pct
+            )
+        });
     let short_name = spec
         .repo_id
         .rsplit('/')
@@ -733,10 +817,7 @@ fn render_model_index_yaml(spec: &ModelStageSpec, tuned: &EvalReport) -> String 
           - name: Reasoning Score (0-60)
             type: score
             value: {rea:.1}
-          - name: Control Retention (%)
-            type: accuracy
-            value: {ctrl_pct:.1}
-",
+{ctrl_metric}",
         ds_repo = spec.dataset_repo_id,
         pass_pct = eval_s.strict_pass_pct,
         rea = eval_s.mean_reasoning_score,

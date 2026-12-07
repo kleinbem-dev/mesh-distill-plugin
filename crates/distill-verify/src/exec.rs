@@ -1,7 +1,7 @@
 //! Sandboxed deterministic execution graders for SQLite SQL, `jq`, and Python (`v2`–`v4.1`).
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -17,29 +17,46 @@ use serde_json::{Number, Value};
 use crate::rubric::GradedTaskResult;
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(2);
-const SQL_MAX_VM_OPS: i32 = 200_000;
+const SQL_MAX_VM_OPS: i64 = 200_000;
+const MAX_SUBPROCESS_BYTES: u64 = 1 << 20;
 
-static SQL_LINE_COMMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"--[^\n]*").expect("valid sql line comment regex"));
-static SQL_BLOCK_COMMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("valid sql block comment regex"));
 static SQL_SELECT_OR_WITH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:SELECT|WITH)\b").expect("valid sql prefix regex"));
 static SQL_FORBIDDEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|REPLACE|REINDEX)\b",
+        r"(?i)\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|REPLACE\s+INTO|REINDEX)\b",
     )
     .expect("valid sql forbidden regex")
 });
 
 const PY_RUNNER: &str = r#"
-import ast, json, sys
+import ast, builtins, json, os, resource, sys
 
 ALLOWED_IMPORTS = {
     "bisect","calendar","collections","copy","csv","datetime","decimal",
-    "fnmatch","fractions","functools","heapq","ipaddress","itertools",
-    "json","math","operator","re","statistics","string","typing",
+    "fractions","functools","heapq","ipaddress","itertools",
+    "json","math","re","statistics","string","typing",
 }
+_INTERNAL_IMPORTS = ALLOWED_IMPORTS | {"_strptime"}
+for _pre in tuple(_INTERNAL_IMPORTS) + ("collections.abc",):
+    __import__(_pre)
+__import__("datetime").datetime.strptime("2026-01-01", "%Y-%m-%d")
+
+_result_fd = os.dup(1)
+os.dup2(2, 1)
+
+def _emit(obj):
+    data = json.dumps(obj).encode("utf-8")
+    os.write(_result_fd, data)
+    os.close(_result_fd)
+
+try:
+    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
+    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+except (OSError, ValueError):
+    pass
+
 FORBIDDEN_NAMES = {
     "__builtins__","__import__","__loader__","__spec__","breakpoint",
     "compile","delattr","eval","exec","getattr","globals","input","locals",
@@ -51,12 +68,13 @@ FORBIDDEN_ATTRS = {
 }
 
 payload = json.loads(sys.stdin.read())
+sys.stdin.close()
 code = payload["code"]
 try:
     tree = ast.parse(code)
 except SyntaxError as exc:
-    print(json.dumps({"ok": False, "violation": False, "error": f"python syntax error: {exc.msg}"}))
-    sys.exit(0)
+    _emit({"ok": False, "violation": False, "error": f"python syntax error: {exc.msg}"})
+    raise SystemExit(0)
 
 has_solve = False
 for node in ast.walk(tree):
@@ -65,35 +83,71 @@ for node in ast.walk(tree):
     elif isinstance(node, ast.Import):
         for alias in node.names:
             if alias.name.split(".")[0] not in ALLOWED_IMPORTS:
-                print(json.dumps({"ok": False, "violation": True, "error": f"forbidden python import: {alias.name}"}))
-                sys.exit(0)
+                _emit({"ok": False, "violation": True, "error": f"forbidden python import: {alias.name}"})
+                raise SystemExit(0)
     elif isinstance(node, ast.ImportFrom):
         root = (node.module or "").split(".")[0]
         if root not in ALLOWED_IMPORTS:
-            print(json.dumps({"ok": False, "violation": True, "error": f"forbidden python import: {node.module}"}))
-            sys.exit(0)
+            _emit({"ok": False, "violation": True, "error": f"forbidden python import: {node.module}"})
+            raise SystemExit(0)
     elif isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
-        print(json.dumps({"ok": False, "violation": True, "error": f"forbidden python identifier: {node.id}"}))
-        sys.exit(0)
+        _emit({"ok": False, "violation": True, "error": f"forbidden python identifier: {node.id}"})
+        raise SystemExit(0)
     elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
-        print(json.dumps({"ok": False, "violation": True, "error": f"forbidden python attribute: {node.attr}"}))
-        sys.exit(0)
+        _emit({"ok": False, "violation": True, "error": f"forbidden python attribute: {node.attr}"})
+        raise SystemExit(0)
 
 if not has_solve:
-    print(json.dumps({"ok": False, "violation": False, "error": "missing def solve(data)"}))
-    sys.exit(0)
+    _emit({"ok": False, "violation": False, "error": "missing def solve(data)"})
+    raise SystemExit(0)
 
-ns = {"__name__": "__exec_eval__"}
+_orig_import = builtins.__import__
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0 or name.split(".")[0] not in _INTERNAL_IMPORTS:
+        raise ImportError(f"forbidden import: {name}")
+    return _orig_import(name, globals, locals, fromlist, level)
+
+_safe_builtins = {
+    k: getattr(builtins, k)
+    for k in dir(builtins)
+    if k not in FORBIDDEN_NAMES and not k.startswith("_")
+}
+_safe_builtins["__import__"] = _safe_import
+_safe_builtins["__build_class__"] = builtins.__build_class__
+_safe_builtins["__name__"] = "__exec_eval__"
+
+_BLOCKED_EVENTS = (
+    "os.", "subprocess.", "socket.", "urllib.", "http.", "ftplib.",
+    "smtplib.", "poplib.", "imaplib.", "telnetlib.", "ctypes.",
+    "mmap.", "fcntl.", "pty.", "syslog.", "webbrowser.", "sqlite3.",
+    "shutil.", "tempfile.", "glob.", "pathlib.", "cpython.run_",
+)
+def _audit(event, args):
+    if event == "open":
+        raise RuntimeError("sandbox blocked file open")
+    if event == "import":
+        if args and isinstance(args[0], str) and args[0].split(".")[0] in _INTERNAL_IMPORTS:
+            return
+        raise RuntimeError(f"sandbox blocked import: {args}")
+    if event.startswith(_BLOCKED_EVENTS):
+        raise RuntimeError(f"sandbox blocked event: {event}")
+
+code_obj = compile(tree, "<solution>", "exec")
+sys.addaudithook(_audit)
+
+ns = {"__name__": "__exec_eval__", "__builtins__": _safe_builtins}
 try:
-    exec(compile(code, "<solution>", "exec"), ns, ns)
+    exec(code_obj, ns, ns)
     fn = ns.get("solve")
     if not callable(fn):
-        print(json.dumps({"ok": False, "violation": False, "error": "missing callable solve(data)"}))
-        sys.exit(0)
-    outputs = [fn(item) for item in payload["cases"]]
-    print(json.dumps({"ok": True, "violation": False, "outputs": outputs}))
-except Exception as exc:
-    print(json.dumps({"ok": False, "violation": False, "error": f"{type(exc).__name__}: {exc}"}))
+        _emit({"ok": False, "violation": False, "error": "missing callable solve(data)"})
+    else:
+        outputs = [fn(item) for item in payload["cases"]]
+        _emit({"ok": True, "violation": False, "outputs": outputs})
+except BaseException as exc:
+    msg = f"{type(exc).__name__}: {exc}"
+    is_viol = isinstance(exc, RuntimeError) and str(exc).startswith("sandbox blocked")
+    _emit({"ok": False, "violation": is_viol, "error": msg})
 "#;
 
 /// Compare two JSON values strictly on type (`bool != int`), using relative tolerance `tol` on numbers.
@@ -103,13 +157,19 @@ pub fn canonical_equal(actual: &Value, expected: &Value, tol: f64) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => {
+            if let (Some(ai), Some(bi)) = (a.as_i64(), b.as_i64()) {
+                return ai == bi;
+            }
+            if let (Some(au), Some(bu)) = (a.as_u64(), b.as_u64()) {
+                return au == bu;
+            }
             let Some(af) = a.as_f64() else {
                 return false;
             };
             let Some(bf) = b.as_f64() else {
                 return false;
             };
-            if af.is_nan() || af.is_infinite() || bf.is_nan() || bf.is_infinite() {
+            if !af.is_finite() || !bf.is_finite() {
                 return false;
             }
             (af - bf).abs() <= tol * bf.abs().max(1.0)
@@ -130,16 +190,62 @@ pub fn canonical_equal(actual: &Value, expected: &Value, tol: f64) -> bool {
     }
 }
 
+fn strip_sql_comments_and_literals(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.push(' ');
+            }
+            quote @ (b'\'' | b'"') => {
+                out.push(char::from(quote));
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(char::from(quote));
+            }
+            _ => {
+                let ch = sql[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 fn check_sql_safety(sql: &str) -> Result<(), (String, bool)> {
-    let no_line = SQL_LINE_COMMENT_RE.replace_all(sql, "");
-    let cleaned = SQL_BLOCK_COMMENT_RE.replace_all(&no_line, "");
+    let cleaned = strip_sql_comments_and_literals(sql);
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         return Err(("empty SQL query".to_string(), false));
     }
     let trimmed = cleaned.trim_end_matches(';').trim();
     if trimmed.contains(';') {
-        return Err(("multi-statement SQL is forbidden".to_string(), false));
+        return Err(("multi-statement SQL is forbidden".to_string(), true));
     }
     if !SQL_SELECT_OR_WITH_RE.is_match(trimmed) {
         return Err(("SQL must start with SELECT or WITH".to_string(), true));
@@ -151,27 +257,70 @@ fn check_sql_safety(sql: &str) -> Result<(), (String, bool)> {
 }
 
 fn contains_forbidden_jq_ident(expr: &str) -> bool {
-    const FORBIDDEN: &[&[u8]] = &[b"env", b"$ENV", b"input_filename", b"debug"];
+    const FORBIDDEN: &[&[u8]] = &[
+        b"env",
+        b"$ENV",
+        b"input_filename",
+        b"debug",
+        b"import",
+        b"include",
+    ];
     let bytes = expr.as_bytes();
-    for (idx, _) in bytes.iter().enumerate() {
-        let prev_blocks = idx > 0
-            && matches!(
-                bytes[idx - 1],
-                b'.' | b'"' | b'\'' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'
-            );
-        if prev_blocks {
+    let mut i = 0;
+    let mut in_string = false;
+    let mut interp_depths: Vec<u32> = Vec::new();
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    interp_depths.push(1);
+                    in_string = false;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
             continue;
         }
-        for tok in FORBIDDEN {
-            if bytes[idx..].starts_with(tok) {
-                let end = idx + tok.len();
-                let next_word = end < bytes.len()
-                    && matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
-                if !next_word {
-                    return true;
+        if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if let Some(depth) = interp_depths.last_mut() {
+            if bytes[i] == b'(' {
+                *depth += 1;
+            } else if bytes[i] == b')' {
+                *depth -= 1;
+                if *depth == 0 {
+                    interp_depths.pop();
+                    in_string = true;
+                    i += 1;
+                    continue;
                 }
             }
         }
+        let prev_blocks = i > 0
+            && matches!(
+                bytes[i - 1],
+                b'.' | b'"' | b'\'' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'
+            );
+        if !prev_blocks {
+            for tok in FORBIDDEN {
+                if bytes[i..].starts_with(tok) {
+                    let end = i + tok.len();
+                    let next_word = end < bytes.len()
+                        && matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+                    if !next_word {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -187,20 +336,32 @@ fn check_jq_safety(expr: &str) -> Result<(), (String, bool)> {
 }
 
 fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
-    let conn = Connection::open_in_memory().map_err(|e| format!("sqlite open: {e}"))?;
+    let mut conn = Connection::open_in_memory().map_err(|e| format!("sqlite open: {e}"))?;
     conn.execute_batch(setup_sql)
         .map_err(|e| format!("sqlite setup error: {e}"))?;
     conn.execute_batch("PRAGMA query_only = ON;")
         .map_err(|e| format!("sqlite query_only error: {e}"))?;
 
     let start = Instant::now();
+    let mut vm_ops: i64 = 0;
+    conn.progress_handler(
+        1_000,
+        Some(move || {
+            vm_ops += 1_000;
+            vm_ops > SQL_MAX_VM_OPS || start.elapsed() > EXEC_TIMEOUT
+        }),
+    )
+    .map_err(|e| format!("sqlite progress_handler error: {e}"))?;
     let mut stmt = conn
         .prepare(query)
         .map_err(|e| format!("sqlite error: {e}"))?;
+    if !stmt.readonly() {
+        return Err("non-readonly SQLite statement".to_string());
+    }
     let col_count = stmt.column_count();
     let mut rows = stmt.query([]).map_err(|e| format!("sqlite error: {e}"))?;
     let mut out_rows = Vec::new();
-    let mut row_steps: i32 = 0;
+    let mut row_steps: i64 = 0;
 
     while let Some(row) = rows.next().map_err(|e| format!("sqlite error: {e}"))? {
         row_steps += 1;
@@ -226,33 +387,64 @@ fn run_sql_case(setup_sql: &str, query: &str) -> Result<Value, String> {
     Ok(Value::Array(out_rows))
 }
 
-fn wait_with_timeout(
+fn run_piped_with_timeout(
     mut child: std::process::Child,
+    stdin_payload: Vec<u8>,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    let stdin_thr = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&stdin_payload);
+        })
+    });
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_thr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe {
+            let _ = p.take(MAX_SUBPROCESS_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe {
+            let _ = p.take(MAX_SUBPROCESS_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("wait_with_output failed: {e}"));
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("execution timed out".to_string());
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(t) = stdin_thr {
+                    let _ = t.join();
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let _ = out_thr.join();
+                let _ = err_thr.join();
+                return Err("execution timed out".to_string());
             }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => return Err(format!("try_wait failed: {e}")),
         }
+    };
+    if let Some(t) = stdin_thr {
+        let _ = t.join();
     }
+    Ok(std::process::Output {
+        status,
+        stdout: out_thr.join().unwrap_or_default(),
+        stderr: err_thr.join().unwrap_or_default(),
+    })
 }
 
 fn run_jq_case(expr: &str, input: &Value) -> Result<Value, String> {
-    let mut child = Command::new("jq")
+    let payload = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+    let child = Command::new("jq")
         .args(["-c", "--", expr])
         .env_clear()
         .stdin(Stdio::piped())
@@ -261,11 +453,7 @@ fn run_jq_case(expr: &str, input: &Value) -> Result<Value, String> {
         .spawn()
         .map_err(|e| format!("jq spawn failed: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = serde_json::to_vec(input).map_err(|e| e.to_string())?;
-        let _ = stdin.write_all(&payload);
-    }
-    let output = wait_with_timeout(child, EXEC_TIMEOUT)?;
+    let output = run_piped_with_timeout(child, payload, EXEC_TIMEOUT)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let first = stderr.lines().next().unwrap_or("non-zero exit");
@@ -288,19 +476,20 @@ fn run_python_cases(code: &str, cases: &[ExecCase]) -> Result<Vec<Value>, (Strin
         .map(|c| c.input.clone().unwrap_or(Value::Null))
         .collect();
     let payload = serde_json::json!({ "code": code, "cases": inputs });
-    let mut child = Command::new("python3")
-        .args(["-I", "-c", PY_RUNNER])
+    let bytes = serde_json::to_vec(&payload).map_err(|e| (e.to_string(), false))?;
+    let sandbox_dir =
+        tempfile::tempdir().map_err(|e| (format!("python sandbox dir failed: {e}"), false))?;
+    let child = Command::new("python3")
+        .args(["-I", "-S", "-B", "-c", PY_RUNNER])
+        .current_dir(sandbox_dir.path())
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| (format!("python3 spawn failed: {e}"), false))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(&payload).map_err(|e| (e.to_string(), false))?;
-        let _ = stdin.write_all(&bytes);
-    }
-    let output = wait_with_timeout(child, EXEC_TIMEOUT).map_err(|e| (e, false))?;
+    let output = run_piped_with_timeout(child, bytes, EXEC_TIMEOUT).map_err(|e| (e, false))?;
     if !output.status.success() {
         return Err(("python runner exited non-zero".to_string(), false));
     }
@@ -322,7 +511,17 @@ fn run_python_cases(code: &str, cases: &[ExecCase]) -> Result<Vec<Value>, (Strin
         .get("outputs")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| ("python runner returned no outputs".to_string(), false))?;
+    if arr.len() != cases.len() {
+        return Err((
+            format!(
+                "python runner returned {} outputs for {} cases",
+                arr.len(),
+                cases.len()
+            ),
+            false,
+        ));
+    }
     Ok(arr)
 }
 
@@ -443,6 +642,10 @@ fn run_verified_solution(
     checks: &mut BTreeMap<String, bool>,
     reasons: &mut Vec<String>,
 ) -> bool {
+    if public_cases.is_empty() && hidden_cases.is_empty() {
+        reasons.push("exec task defines no public or hidden test cases".to_string());
+        return false;
+    }
     let preflight = match exec_kind {
         ExecKind::Sql => check_sql_safety(solution),
         ExecKind::Jq => check_jq_safety(solution),
@@ -454,7 +657,7 @@ fn run_verified_solution(
     }
 
     let pub_out = eval_cases(exec_kind, solution, public_cases);
-    let grounding_violation = pub_out.violation;
+    let mut grounding_violation = pub_out.violation;
     checks.insert("safe_and_valid".to_string(), pub_out.ran_without_error);
     checks.insert(
         "public_pass".to_string(),
@@ -465,6 +668,7 @@ fn run_verified_solution(
     }
     if pub_out.ran_without_error {
         let hid_out = eval_cases(exec_kind, solution, hidden_cases);
+        grounding_violation |= hid_out.violation;
         checks.insert(
             "hidden_pass".to_string(),
             hid_out.ran_without_error && hid_out.all_matched,
@@ -509,8 +713,16 @@ pub fn grade_exec_task(
 
     let required_keys = schema_mode.required_keys();
     if let Some(parsed) = parsed_opt {
-        let exact_keys = parsed.len() == required_keys.len()
-            && required_keys.iter().all(|k| parsed.contains_key(*k));
+        let exact_keys = match schema_mode {
+            SchemaMode::PlanFirst => parsed
+                .keys()
+                .map(String::as_str)
+                .eq(required_keys.iter().copied()),
+            SchemaMode::Compact => {
+                parsed.len() == required_keys.len()
+                    && required_keys.iter().all(|k| parsed.contains_key(*k))
+            }
+        };
         let non_empty = exact_keys
             && required_keys.iter().all(|k| {
                 parsed

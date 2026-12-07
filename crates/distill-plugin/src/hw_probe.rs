@@ -1,10 +1,14 @@
 //! Hardware, memory, power-rail, and toolchain preflight (`mesh-distill check`).
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Detected GPU device summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,12 +66,72 @@ fn parse_meminfo_kb(contents: &str, key: &str) -> Option<u64> {
     None
 }
 
-fn cmd_first_line(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    if !out.status.success() {
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+fn kill_probe_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `child` was spawned with `process_group(0)` so `-pgid` signals its isolated probe group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_probe_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let out_pipe = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
+                kill_probe_group(&mut child);
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                kill_probe_group(&mut child);
+                return None;
+            }
+        }
+    };
+    let remaining = PROBE_TIMEOUT
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let Ok(bytes) = rx.recv_timeout(remaining) else {
+        kill_probe_group(&mut child);
+        return None;
+    };
+    if !status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn cmd_first_line(program: &str, args: &[&str]) -> Option<String> {
+    let text = run_probe_stdout(program, args)?;
     text.lines()
         .next()
         .map(|s| s.trim().to_string())
@@ -75,50 +139,83 @@ fn cmd_first_line(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn cmd_exists(program: &str, arg: &str) -> bool {
-    Command::new(program)
-        .arg(arg)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    let mut cmd = Command::new(program);
+    cmd.arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
+                kill_probe_group(&mut child);
+                return true;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return false,
+        }
+    }
+}
+
+fn read_channel_mw(dir: &Path, ch: u8) -> Option<u64> {
+    let mv = fs::read_to_string(dir.join(format!("in{ch}_input")))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())?;
+    let ma = fs::read_to_string(dir.join(format!("curr{ch}_input")))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|i| u64::try_from(i.max(0)).unwrap_or(0))?;
+    Some(mv.saturating_mul(ma) / 1_000)
 }
 
 fn probe_jetson_ina3221_mw() -> Option<u64> {
     let base = Path::new("/sys/bus/i2c/drivers/ina3221");
-    let entries = fs::read_dir(base).ok()?;
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = fs::read_dir(base).ok()?.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut fallback = None;
+    for entry in entries {
         let hwmon_root = entry.path().join("hwmon");
-        let Ok(hwmons) = fs::read_dir(hwmon_root) else {
+        let Ok(hwmons_iter) = fs::read_dir(hwmon_root) else {
             continue;
         };
-        for hm in hwmons.flatten() {
+        let mut hwmons: Vec<_> = hwmons_iter.flatten().collect();
+        hwmons.sort_by_key(std::fs::DirEntry::file_name);
+        for hm in hwmons {
             let dir = hm.path();
-            let mv = fs::read_to_string(dir.join("in1_input"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            let ma = fs::read_to_string(dir.join("curr1_input"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            if let (Some(v), Some(i)) = (mv, ma) {
-                return Some((v * i) / 1_000);
+            for ch in 1..=3_u8 {
+                let label = fs::read_to_string(dir.join(format!("in{ch}_label"))).ok();
+                if label.as_deref().is_some_and(|l| l.trim() == "VDD_IN")
+                    && let Some(mw) = read_channel_mw(&dir, ch)
+                {
+                    return Some(mw);
+                }
+            }
+            if fallback.is_none() {
+                fallback = read_channel_mw(&dir, 1);
             }
         }
     }
-    None
+    fallback
 }
 
 fn probe_nvidia_gpus(jetson_tegra: bool, mem_total_mib: Option<u64>) -> Vec<GpuDeviceInfo> {
-    let Ok(out) = Command::new("nvidia-smi")
-        .args([
+    let Some(stdout) = run_probe_stdout(
+        "nvidia-smi",
+        &[
             "--query-gpu=name,memory.total,memory.free",
             "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+        ],
+    ) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let mut gpus = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split(',').map(str::trim).collect();

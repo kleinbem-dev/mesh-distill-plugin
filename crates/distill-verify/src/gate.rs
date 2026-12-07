@@ -87,6 +87,9 @@ pub struct EvalReport {
     /// Source benchmark task JSONL filename or path.
     #[serde(default)]
     pub tasks_file: Option<String>,
+    /// Optional whole-file SHA-256 of the evaluated local GGUF artifact (binds promotion to evaluated weights).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_sha256: Option<String>,
     /// Per-split aggregated metrics keyed by split name.
     pub summary: BTreeMap<String, SplitSummary>,
     /// Individual per-task grading records.
@@ -302,17 +305,22 @@ pub fn evaluate_go_no_go(
     let eval_escalation_pp_delta = round1(a_eval.escalation_rate_pct - b_eval.escalation_rate_pct);
     let control_strict_pass_pp_delta = round1(a_ctrl.strict_pass_pct - b_ctrl.strict_pass_pct);
 
+    let has_eval = b_eval.count > 0 && a_eval.count > 0;
     let gates = GateCheckResults {
         reasoning_gain: GateStatus::from(
-            eval_reasoning_delta >= thresholds.min_eval_reasoning_delta,
+            has_eval && eval_reasoning_delta >= thresholds.min_eval_reasoning_delta,
         ),
         strict_pass_gain: GateStatus::from(
-            eval_strict_pass_pp_delta >= thresholds.min_eval_strict_pass_pp_delta,
+            has_eval && eval_strict_pass_pp_delta >= thresholds.min_eval_strict_pass_pp_delta,
         ),
         no_control_regression: GateStatus::from(
-            control_strict_pass_pp_delta >= thresholds.min_control_strict_pass_pp_delta,
+            b_ctrl.count > 0
+                && a_ctrl.count > 0
+                && control_strict_pass_pp_delta >= thresholds.min_control_strict_pass_pp_delta,
         ),
-        no_grounding_regression: GateStatus::from(eval_grounding_violation_pp_delta <= 0.0),
+        no_grounding_regression: GateStatus::from(
+            has_eval && eval_grounding_violation_pp_delta <= 0.0,
+        ),
     };
 
     GoNoGoVerdict {

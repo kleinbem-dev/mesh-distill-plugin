@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -11,23 +13,25 @@ from .grade import grade_task, load_tasks
 from .schema import normalize_prompt, parse_strict_json, strip_thinking
 
 
-def _canonicalize_verified_exec(task: dict[str, Any], raw_text: str) -> tuple[str, dict[str, Any]]:
-    """Grade raw_text; if exec logic passed (reasoning==60, schema_exact) behind fences, strip fences."""
+def _canonicalize_verified_exec(
+    task: dict[str, Any], raw_text: str
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Grade raw_text; return (canonical_or_clean_text, effective_grade, original_grade)."""
     cleaned = strip_thinking(raw_text)
-    graded = grade_task(task, cleaned)
+    orig_graded = grade_task(task, cleaned)
     if (
-        graded["strict_pass"]
+        orig_graded["strict_pass"]
         or task.get("task_type") != "exec"
-        or graded.get("grounding_violation")
-        or graded.get("reasoning_score") != 60
-        or not graded.get("checks", {}).get("schema_exact")
+        or orig_graded.get("grounding_violation")
+        or orig_graded.get("reasoning_score") != 60
+        or not orig_graded.get("checks", {}).get("schema_exact")
     ):
-        return cleaned, graded
+        return cleaned, orig_graded, orig_graded
     parsed, _, _ = parse_strict_json(cleaned)
     if parsed is None:
-        return cleaned, graded
+        return cleaned, orig_graded, orig_graded
     canonical = json.dumps(parsed, ensure_ascii=False)
-    return canonical, grade_task(task, canonical)
+    return canonical, grade_task(task, canonical), orig_graded
 
 
 def _as_list(value: object) -> list[Any] | None:
@@ -135,7 +139,12 @@ def prepare_dataset(
                     continue
 
                 norm = normalize_prompt(user_prompt)
-                if norm in blocked_prompts:
+                has_blocked_turn = any(
+                    isinstance(c := m.get("content"), str)
+                    and normalize_prompt(c) in blocked_prompts
+                    for m in messages
+                )
+                if has_blocked_turn or norm in blocked_prompts:
                     stats["skipped_eval_or_control_leak"] += 1
                     continue
 
@@ -147,12 +156,17 @@ def prepare_dataset(
                         stats["skipped_unknown_task"] += 1
                         continue
                     if recover_verified_drafts:
-                        cand_text, graded = _canonicalize_verified_exec(matched_task, final_content)
-                        if cand_text != final_content and graded["score"] >= min_score:
+                        cand_text, cand_graded, orig_final_graded = _canonicalize_verified_exec(
+                            matched_task, final_content
+                        )
+                        if cand_text != final_content and cand_graded["score"] >= min_score:
                             final_content = cand_text
                             selected_source = "final_canonicalized"
+                            graded = cand_graded
+                        else:
+                            graded = orig_final_graded
                         if graded["score"] < min_score or graded.get("grounding_violation"):
-                            best_draft_hit: tuple[int, str, str] | None = None
+                            best_draft_hit: tuple[int, str, str, dict[str, Any]] | None = None
                             for raw_draft in drafts:
                                 if not isinstance(raw_draft, dict):
                                     continue
@@ -160,7 +174,9 @@ def prepare_dataset(
                                 d_raw = str(draft_d.get("text") or "")
                                 if not d_raw.strip():
                                     continue
-                                d_clean, d_grade = _canonicalize_verified_exec(matched_task, d_raw)
+                                d_clean, d_grade, _ = _canonicalize_verified_exec(
+                                    matched_task, d_raw
+                                )
                                 if (
                                     d_grade["score"] >= min_score
                                     and not d_grade.get("grounding_violation")
@@ -173,10 +189,11 @@ def prepare_dataset(
                                         int(d_grade["score"]),
                                         d_clean,
                                         str(draft_d.get("model") or "draft"),
+                                        d_grade,
                                     )
                             if best_draft_hit is not None:
                                 final_content = best_draft_hit[1]
-                                graded = grade_task(matched_task, final_content)
+                                graded = best_draft_hit[3]
                                 selected_source = f"verified_draft:{best_draft_hit[2]}"
                     else:
                         graded = grade_task(matched_task, final_content)
@@ -200,7 +217,13 @@ def prepare_dataset(
                 sft_messages.append({"role": "assistant", "content": final_content})
 
                 dpo_pair: dict[str, Any] | None = None
-                if matched_task is not None and graded is not None and graded["score"] >= min_score:
+                dpo_min_score = min_score if require_grade_pass else 100
+                if (
+                    matched_task is not None
+                    and graded is not None
+                    and not graded.get("grounding_violation")
+                    and int(graded["score"]) >= dpo_min_score
+                ):
                     best_rej: tuple[int, str, str] | None = None
                     for raw_draft in drafts:
                         if not isinstance(raw_draft, dict):
@@ -209,7 +232,9 @@ def prepare_dataset(
                         draft_text = strip_thinking(str(draft_d.get("text") or ""))
                         if not draft_text or draft_text == final_content:
                             continue
-                        dg = grade_task(matched_task, draft_text)
+                        cand_rej, _, dg = _canonicalize_verified_exec(matched_task, draft_text)
+                        if cand_rej == final_content:
+                            continue
                         d_score = int(dg["score"])
                         # Prefer the highest-scoring failing draft (valid JSON, wrong logic)
                         # so DPO focuses gradient on reasoning bugs rather than syntax noise.
@@ -281,21 +306,35 @@ def prepare_dataset(
     dpo_path = out_dir / "train_dpo.jsonl"
     manifest_path = out_dir / "manifest.json"
 
-    with sft_path.open("w", encoding="utf-8") as fh:
-        for row in kept_sft:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    def _write_atomic(dest: Path, text: str) -> None:
+        fd, tmp_str = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=out_dir)
+        tmp_path = Path(tmp_str)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            tmp_path.replace(dest)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
-    with meta_path.open("w", encoding="utf-8") as fh:
-        for row in kept_meta:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    with dpo_path.open("w", encoding="utf-8") as fh:
-        for row in dpo_rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    _write_atomic(
+        sft_path,
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in kept_sft),
+    )
+    _write_atomic(
+        meta_path,
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in kept_meta),
+    )
+    _write_atomic(
+        dpo_path,
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in dpo_rows),
+    )
 
     manifest = {
-        "capture_files": [str(p) for p in capture_paths],
-        "tasks_file": str(tasks_path),
+        "capture_files": [p.name for p in capture_paths],
+        "tasks_file": tasks_path.name,
         "filters": {
             "min_drafts": min_drafts,
             "require_grade_pass": require_grade_pass,
@@ -304,12 +343,12 @@ def prepare_dataset(
         },
         "stats": stats,
         "outputs": {
-            "train_sft": str(sft_path),
-            "train_provenance": str(meta_path),
-            "train_dpo": str(dpo_path),
+            "train_sft": sft_path.name,
+            "train_provenance": meta_path.name,
+            "train_dpo": dpo_path.name,
         },
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _write_atomic(manifest_path, json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 

@@ -23,7 +23,8 @@ SAFE_ADAPTER_FILES = (
 
 def _basename(value: Any) -> Any:
     if isinstance(value, str) and ("/" in value or "\\" in value):
-        return Path(value).name
+        parts = [p for p in value.replace("\\", "/").split("/") if p]
+        return parts[-1] if parts else value
     return value
 
 
@@ -34,6 +35,8 @@ def _sanitize_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         clean["capture_files"] = [_basename(p) for p in clean["capture_files"]]
     if isinstance(clean.get("outputs"), dict):
         clean["outputs"] = {k: _basename(v) for k, v in clean["outputs"].items()}
+    if "tasks_file" in clean and clean["tasks_file"] is not None:
+        clean["tasks_file"] = _basename(clean["tasks_file"])
     return clean
 
 
@@ -46,20 +49,17 @@ def _sanitize_config_paths(cfg: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
-def _check_dpo_leakage(dpo_path: Path, blocked: set[str]) -> int:
+def _check_messages_leakage(jsonl_path: Path, key: str, blocked: set[str]) -> int:
     count = 0
-    with dpo_path.open("r", encoding="utf-8") as fh:
+    with jsonl_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             if not line.strip():
                 continue
             row = json.loads(line)
-            for msg in row.get("prompt_messages", []):
-                if (
-                    msg.get("role") == "user"
-                    and normalize_prompt(msg.get("content", "")) in blocked
-                ):
+            for msg in row.get(key, []):
+                if normalize_prompt(str(msg.get("content", ""))) in blocked:
                     raise ValueError(
-                        f"leakage check failed: eval/control prompt found in {dpo_path}"
+                        f"leakage check failed: eval/control prompt found in {jsonl_path}"
                     )
             count += 1
     return count
@@ -104,7 +104,11 @@ def stage_dataset_repo(
 
     sft_path = prepared_dir / "train_sft.jsonl"
     dpo_path = prepared_dir / "train_dpo.jsonl"
-    dpo_count = _check_dpo_leakage(dpo_path, blocked) if dpo_path.is_file() else 0
+    if sft_path.is_file():
+        _check_messages_leakage(sft_path, "messages", blocked)
+    dpo_count = (
+        _check_messages_leakage(dpo_path, "prompt_messages", blocked) if dpo_path.is_file() else 0
+    )
 
     manifest = _sanitize_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -145,7 +149,7 @@ def stage_dataset_repo(
 
     stats = manifest.get("stats", {})
     readme = f"""---
-license: mit
+license: apache-2.0
 task_categories:
   - text-generation
 language:
@@ -184,14 +188,52 @@ All prompts are synthetic public benchmark tasks; no private user traffic or cre
 
 def _copy_safe_adapter_files(adapter_dir: Path, dest_dir: Path) -> list[str]:
     """Copy SafeTensors + JSON/Jinja adapter artifacts only (skips pickle .bin and ref/)."""
+    if dest_dir.exists() or dest_dir.is_symlink():
+        if dest_dir.is_dir() and not dest_dir.is_symlink():
+            shutil.rmtree(dest_dir)
+        else:
+            dest_dir.unlink()
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for name in SAFE_ADAPTER_FILES:
         src = adapter_dir / name
-        if src.is_file():
+        if not src.is_symlink() and src.is_file():
             shutil.copy2(src, dest_dir / name)
             copied.append(name)
     return copied
+
+
+def _is_filesystem_model_path(model: str) -> bool:
+    if model.startswith(("local-gguf/",)):
+        return False
+    if "\\" in model or ":" in model or model.startswith(("/", "./", "../", "~")):
+        return True
+    return model.endswith(".gguf") and "/" in model
+
+
+def _sanitize_eval_report_obj(rep: dict[str, Any]) -> dict[str, Any]:
+    clean = dict(rep)
+    model_val = clean.get("model")
+    if isinstance(model_val, str) and _is_filesystem_model_path(model_val):
+        clean["model"] = _basename(model_val)
+    if clean.get("tasks_file") is not None:
+        clean["tasks_file"] = _basename(clean["tasks_file"])
+    url = str(clean.get("base_url") or "")
+    if url and (
+        "@" in url
+        or not url.startswith(
+            (
+                "http://127.0.0.1/",
+                "http://127.0.0.1:",
+                "http://localhost/",
+                "http://localhost:",
+                "http://[::1]/",
+                "http://[::1]:",
+            )
+        )
+    ):
+        clean["base_url"] = "http://127.0.0.1/v1"
+    return clean
 
 
 def stage_model_repo(
@@ -219,10 +261,20 @@ def stage_model_repo(
     comparison_md = format_comparison(base_report, tuned_report, teacher_report)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(base_report, out_dir / "eval-base.json")
-    shutil.copy2(tuned_report, out_dir / "eval-tuned.json")
+    (out_dir / "eval-base.json").write_text(
+        json.dumps(_sanitize_eval_report_obj(base), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "eval-tuned.json").write_text(
+        json.dumps(_sanitize_eval_report_obj(tuned), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     if teacher_report and teacher_report.is_file():
-        shutil.copy2(teacher_report, out_dir / "eval-teacher.json")
+        teacher_obj = json.loads(teacher_report.read_text(encoding="utf-8"))
+        (out_dir / "eval-teacher.json").write_text(
+            json.dumps(_sanitize_eval_report_obj(teacher_obj), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
     telemetry_lines: list[str] = []
     if run_config_path and run_config_path.is_file():
@@ -260,10 +312,20 @@ def stage_model_repo(
 
     gguf_filename = quant_gguf_name or "<model>-MoA-Distill-Q4_K_M.gguf"
     if artifact_manifest_path and artifact_manifest_path.is_file():
-        shutil.copy2(artifact_manifest_path, out_dir / "artifact-manifest.json")
         am = json.loads(artifact_manifest_path.read_text(encoding="utf-8"))
         if am.get("quant_gguf") and quant_gguf_name is None:
-            gguf_filename = Path(am["quant_gguf"]).name
+            gguf_filename = str(_basename(am["quant_gguf"]))
+        for k in ("adapter_dir", "fused_safetensors_dir", "bf16_gguf", "quant_gguf"):
+            if k in am and am[k] is not None:
+                am[k] = _basename(am[k])
+        if isinstance(am.get("commands"), dict):
+            am["commands"] = {
+                ck: [_basename(arg) for arg in cv] if isinstance(cv, list) else cv
+                for ck, cv in am["commands"].items()
+            }
+        (out_dir / "artifact-manifest.json").write_text(
+            json.dumps(am, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     copied_adapter: list[str] = []
     if adapter_dir and adapter_dir.is_dir():

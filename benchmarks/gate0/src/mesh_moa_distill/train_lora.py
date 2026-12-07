@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TrainPreset:
     name: str
     max_seq_len: int
@@ -257,10 +257,12 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
         return messages_to_prompt_completion(tokenizer, row["messages"])
 
     max_len = int(preset["max_seq_len"])
+    bos_extra = 1 if getattr(tokenizer, "bos_token_id", None) is not None else 0
 
     def _fits_eos_safe(row: dict[str, str]) -> bool:
-        ids = tokenizer.encode(row["prompt"] + row["completion"], add_special_tokens=False)
-        return len(ids) <= max_len
+        p_ids = tokenizer.encode(row["prompt"], add_special_tokens=False)
+        c_ids = tokenizer.encode(row["completion"], add_special_tokens=False)
+        return len(p_ids) + len(c_ids) + bos_extra <= max_len
 
     raw_train = load_dataset("json", data_files=config["train_file"], split="train")
     mapped_train = raw_train.map(_to_pc, remove_columns=list(raw_train.column_names))
@@ -330,9 +332,21 @@ def run_training(config: dict[str, Any]) -> dict[str, Any]:
     train_output = trainer.train()
     wall_secs = round(time.monotonic() - t0, 2)
 
+    import os
+    import shutil
+
     adapter_dir = out_dir / "adapter"
-    trainer.save_model(str(adapter_dir))
-    tokenizer.save_pretrained(str(adapter_dir))
+    tmp_adapter = out_dir / f".adapter.{os.getpid()}.tmp"
+    if tmp_adapter.exists():
+        shutil.rmtree(tmp_adapter)
+    trainer.save_model(str(tmp_adapter))
+    tokenizer.save_pretrained(str(tmp_adapter))
+    (tmp_adapter / "adapter_complete.json").write_text(
+        json.dumps({"stage": "sft", "complete": True}) + "\n", encoding="utf-8"
+    )
+    if adapter_dir.exists():
+        shutil.rmtree(adapter_dir)
+    tmp_adapter.replace(adapter_dir)
 
     telemetry = {
         "wall_seconds": wall_secs,
@@ -374,7 +388,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--lr", type=float, default=None, help="Override preset learning rate")
+    parser.add_argument(
+        "--lr",
+        "--learning-rate",
+        dest="lr",
+        type=float,
+        default=None,
+        help="Override preset learning rate",
+    )
     parser.add_argument(
         "--max-seq-len", type=int, default=None, help="Override preset max sequence length"
     )
