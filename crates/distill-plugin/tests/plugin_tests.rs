@@ -359,23 +359,22 @@ async fn wait_until_exited_unreaped(pid: u32) {
     }
     #[cfg(windows)]
     {
+        const WAIT_SCRIPT: &str = concat!(
+            "import ctypes, sys\n",
+            "k = ctypes.windll.kernel32\n",
+            "k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n",
+            "k.OpenProcess.restype = ctypes.c_void_p\n",
+            "k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]\n",
+            "k.WaitForSingleObject.restype = ctypes.c_uint32\n",
+            "k.CloseHandle.argtypes = [ctypes.c_void_p]\n",
+            "h = k.OpenProcess(0x00100000, 0, int(sys.argv[1]))\n",
+            "if h:\n",
+            "    rc = k.WaitForSingleObject(h, 5000)\n",
+            "    k.CloseHandle(h)\n",
+            "    sys.exit(0 if rc == 0 else 1)\n",
+        );
         let status = Command::new(&*PYTHON_BIN)
-            .args([
-                "-c",
-                "import ctypes, sys\n\
-                 k = ctypes.windll.kernel32\n\
-                 k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n\
-                 k.OpenProcess.restype = ctypes.c_void_p\n\
-                 k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]\n\
-                 k.WaitForSingleObject.restype = ctypes.c_uint32\n\
-                 k.CloseHandle.argtypes = [ctypes.c_void_p]\n\
-                 h = k.OpenProcess(0x00100000, 0, int(sys.argv[1]))\n\
-                 if h:\n\
-                     rc = k.WaitForSingleObject(h, 5000)\n\
-                     k.CloseHandle(h)\n\
-                     sys.exit(0 if rc == 0 else 1)\n",
-                &pid.to_string(),
-            ])
+            .args(["-c", WAIT_SCRIPT, &pid.to_string()])
             .status()
             .await
             .expect("WaitForSingleObject probe");
