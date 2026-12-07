@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Deterministic SQLite, jq, and CLI execution graders and #2575 Go/No-Go gate"
 
 [lints]

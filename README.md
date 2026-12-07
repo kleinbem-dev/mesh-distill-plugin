@@ -86,10 +86,12 @@ mesh-distill promote \
 
 ## Build & Verify
 
+Requires a standard Rust stable toolchain (`cargo`), plus Python 3.11+ and `jq` on `PATH` for the execution-verified Python and `jq` benchmark graders (SQLite is compiled in via bundled `rusqlite`; Nix users can optionally enter `nix develop`):
+
 ```bash
-nix develop
+cargo build --locked --release
+cargo test --workspace --locked
 cargo xtask preflight
-cargo test --workspace
 ```
 
 ## License

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::cli::PluginArgs;
+use crate::cli::{DEFAULT_WORKER_PYTHON, PluginArgs};
 use crate::hw_probe::run_preflight;
 use crate::supervisor::{PreemptPolicy, TrainerSupervisor};
 
@@ -151,7 +151,7 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
                 .description(
                     "Python interpreter with peft/trl/bitsandbytes for isolated worker runs.",
                 )
-                .default_value(&json!("python3")),
+                .default_value(&json!(DEFAULT_WORKER_PYTHON)),
         )
         .setting(
             config_setting("worker_script", config_path())

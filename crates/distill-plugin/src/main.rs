@@ -445,7 +445,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&slot)?);
             Ok(())
         }
-        Some(Command::StageHf { target }) => cmd_stage_hf(target),
+        Some(Command::StageHf { target }) => cmd_stage_hf(*target),
         Some(Command::Job { action }) => run_job_cli(&cli.plugin_args, action),
         Some(Command::Plugin) | None => run_async_plugin(cli.plugin_args),
     }

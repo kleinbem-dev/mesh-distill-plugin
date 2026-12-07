@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import tempfile
 import unittest
 from collections import Counter
@@ -1161,6 +1162,41 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_tasks(bad_rx)
 
+            bad_str_rx = Path(tmp) / "bad_str_rx.jsonl"
+            bad_str_rx.write_text(
+                json.dumps(
+                    {
+                        "id": "c-bad-str",
+                        "split": "control",
+                        "prompt": "Hi",
+                        "answer_any": "(",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "answer_any must be a list"):
+                load_tasks(bad_str_rx)
+
+            if sys.platform in ("linux", "win32"):
+                py_tasks = load_tasks(EXEC_TASKS_PATH)
+                py_task = next(t for t in py_tasks if t.get("exec_kind") == "python")
+                oom_graded = grade_exec_response(
+                    py_task,
+                    json.dumps(
+                        {
+                            "kind": "python",
+                            "solution": "def solve(data):\n    return len(bytearray(320 * 1024 * 1024))\n",
+                            "why": "memory cap check",
+                        }
+                    ),
+                )
+                self.assertFalse(oom_graded["strict_pass"])
+                self.assertTrue(
+                    any("MemoryError" in r for r in oom_graded["reasons"]),
+                    oom_graded["reasons"],
+                )
+
         with tempfile.TemporaryDirectory() as tmp:
             train_f = Path(tmp) / "train.jsonl"
             train_f.write_text(
@@ -1189,6 +1225,91 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
+
+    def test_worker_stage_stamp_resumes_completed_stages_and_invalidates_stale_adapters(
+        self,
+    ) -> None:
+        import importlib.util
+        import io
+        from unittest import mock
+
+        from mesh_moa_distill import fuse_and_export, train_dpo, train_lora
+
+        worker_path = Path(__file__).resolve().parents[3] / "workers" / "cuda-qlora" / "worker.py"
+        spec_obj = importlib.util.spec_from_file_location("cuda_qlora_worker", worker_path)
+        assert spec_obj is not None and spec_obj.loader is not None
+        worker_mod = importlib.util.module_from_spec(spec_obj)
+        spec_obj.loader.exec_module(worker_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sft_file = root / "train_sft.jsonl"
+            dpo_file = root / "train_dpo.jsonl"
+            sft_file.write_text('{"messages":[]}\n', encoding="utf-8")
+            dpo_file.write_text('{"prompt_messages":[]}\n', encoding="utf-8")
+            out_dir = root / "job-out"
+
+            calls = {"sft": 0, "dpo": 0, "fuse": 0}
+
+            def _write_fake_adapter(adapter_dir: Path) -> None:
+                adapter_dir.mkdir(parents=True, exist_ok=True)
+                for fname in (
+                    "adapter_model.safetensors",
+                    "adapter_config.json",
+                    "tokenizer_config.json",
+                ):
+                    (adapter_dir / fname).write_text("{}", encoding="utf-8")
+
+            def _fake_sft(_argv: list[str]) -> int:
+                calls["sft"] += 1
+                _write_fake_adapter(out_dir / "sft" / "adapter")
+                return 0
+
+            def _fake_dpo(_argv: list[str]) -> int:
+                calls["dpo"] += 1
+                _write_fake_adapter(out_dir / "dpo" / "adapter")
+                return 0
+
+            def _fake_fuse(_argv: list[str]) -> int:
+                calls["fuse"] += 1
+                return 0
+
+            envelope = {
+                "job_id": "job-1",
+                "spec": {
+                    "base_model": "Qwen/Qwen3-4B",
+                    "train_sft_path": str(sft_file),
+                    "train_dpo_path": str(dpo_file),
+                    "output_dir": str(out_dir),
+                    "max_seq_len": 2048,
+                    "lora_r": 16,
+                    "lora_alpha": 32,
+                    "learning_rate": 7e-5,
+                    "sft_epochs": 4,
+                    "dpo_beta": 0.25,
+                    "dpo_learning_rate": 5e-6,
+                    "dpo_epochs": 1,
+                },
+            }
+
+            with (
+                mock.patch.object(train_lora, "main", side_effect=_fake_sft),
+                mock.patch.object(train_dpo, "main", side_effect=_fake_dpo),
+                mock.patch.object(fuse_and_export, "main", side_effect=_fake_fuse),
+            ):
+                worker_mod.run_worker_job(envelope)
+                self.assertEqual(calls, {"sft": 1, "dpo": 1, "fuse": 1})
+
+                # Preemption resume with identical job_id + spec skips completed SFT and DPO.
+                worker_mod.run_worker_job(envelope)
+                self.assertEqual(calls, {"sft": 1, "dpo": 1, "fuse": 2})
+
+                # Different job_id sharing output_dir must invalidate stale adapter stamps.
+                worker_mod.run_worker_job({**envelope, "job_id": "job-2"})
+                self.assertEqual(calls, {"sft": 2, "dpo": 2, "fuse": 3})
+
+            with mock.patch.object(sys, "stdin", io.StringIO("")):
+                self.assertEqual(worker_mod.main(), 2)
 
 
 if __name__ == "__main__":

@@ -215,11 +215,7 @@ impl TrainerSupervisor {
             )
         };
         self.persist_transition(job_id.clone(), phase, detail).await;
-        {
-            let mut guard = self.inner.lock().await;
-            guard.finalizing.remove(&job_id);
-        }
-        self.finalizing_notify.notify_waiters();
+        self.clear_finalizing(&job_id).await;
     }
 
     async fn wait_for_finalizing(&self, id: &JobId) {
@@ -233,6 +229,14 @@ impl TrainerSupervisor {
             }
             notified.await;
         }
+    }
+
+    async fn clear_finalizing(&self, id: &JobId) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.finalizing.remove(id);
+        }
+        self.finalizing_notify.notify_waiters();
     }
 
     async fn reap_finished_if_any(&self) {
@@ -324,6 +328,7 @@ impl TrainerSupervisor {
             }
             let w = guard.running.take()?;
             guard.preemptions_total += 1;
+            guard.finalizing.insert(w.job_id.clone());
             w
         };
         reap_process_group(worker.pid, worker.child).await;
@@ -333,6 +338,7 @@ impl TrainerSupervisor {
             reason.to_string(),
         )
         .await;
+        self.clear_finalizing(&worker.job_id).await;
         Some(worker.job_id)
     }
 
@@ -449,6 +455,7 @@ impl TrainerSupervisor {
     /// Returns [`SupervisorError`] if local inference is active, another job is running, or worker spawn fails.
     pub async fn start_job(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
         self.reap_finished_if_any().await;
+        self.wait_for_finalizing(id).await;
         {
             let mut guard = self.inner.lock().await;
             if guard.preempt_policy == PreemptPolicy::PreemptOnInference
@@ -466,6 +473,11 @@ impl TrainerSupervisor {
             if let Some(admitting_id) = &guard.admitting {
                 return Err(SupervisorError::Busy {
                     detail: format!("{admitting_id} (spawning)"),
+                });
+            }
+            if let Some(reaping_id) = guard.finalizing.iter().next() {
+                return Err(SupervisorError::Busy {
+                    detail: format!("{reaping_id} (reaping)"),
                 });
             }
             guard.admitting = Some(id.clone());
@@ -552,6 +564,7 @@ impl TrainerSupervisor {
                 && !guard.active_inferences.is_empty()
             {
                 guard.preemptions_total += 1;
+                guard.finalizing.insert(job_id.clone());
                 AdmitOutcome::Preempted(guard.active_inferences.len(), child)
             } else {
                 guard.running = Some(RunningWorker {
@@ -576,11 +589,12 @@ impl TrainerSupervisor {
             AdmitOutcome::Preempted(active_inferences, raced_child) => {
                 reap_process_group(pid, raced_child).await;
                 self.persist_transition(
-                    job_id,
+                    job_id.clone(),
                     JobPhase::Preempted,
                     "preempted immediately for concurrent local inference".to_string(),
                 )
                 .await;
+                self.clear_finalizing(&job_id).await;
                 Err(SupervisorError::AdmissionDenied { active_inferences })
             }
         }
@@ -594,6 +608,8 @@ enum AdmitOutcome {
 }
 
 async fn reap_process_group(pid: Option<u32>, mut child: Child) {
+    #[cfg(not(unix))]
+    let _ = pid;
     #[cfg(unix)]
     if let Some(raw_pid) = pid
         && let Ok(pgid) = i32::try_from(raw_pid)

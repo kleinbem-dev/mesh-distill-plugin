@@ -8,10 +8,9 @@ import math
 import re
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .exec_grader import grade_exec_response
 from .schema import (
@@ -244,9 +243,18 @@ def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any
                 raise ValueError(f"{path}:{line_no}: duplicate task id {raw_id!r}")
             seen_ids.add(raw_id)
             for field in regex_fields:
-                for pat in task.get(field, []) or []:
+                raw_pats = task.get(field)
+                if raw_pats is None:
+                    continue
+                if not isinstance(raw_pats, list):
+                    raise ValueError(f"{path}:{line_no}: {field} must be a list of regex strings")
+                for pat in cast(list[object], raw_pats):
+                    if not isinstance(pat, str):
+                        raise ValueError(
+                            f"{path}:{line_no}: {field} entries must be strings, got {pat!r}"
+                        )
                     try:
-                        re.compile(str(pat), re.IGNORECASE)
+                        re.compile(pat, re.IGNORECASE)
                     except re.error as exc:
                         raise ValueError(
                             f"{path}:{line_no}: invalid regex in {field} ({pat!r}): {exc}"
@@ -380,13 +388,14 @@ def chat_completion(
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
         body = json.loads(resp.read().decode("utf-8"))
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    choices = body.get("choices")
-    msg = (
-        choices[0].get("message")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
-        else None
-    )
-    raw_content = msg.get("content") if isinstance(msg, dict) else None
+    choices_raw = body.get("choices")
+    raw_content: object = None
+    if isinstance(choices_raw, list) and choices_raw:
+        c0 = cast(list[object], choices_raw)[0]
+        if isinstance(c0, dict):
+            msg_raw = cast(dict[str, object], c0).get("message")
+            if isinstance(msg_raw, dict):
+                raw_content = cast(dict[str, object], msg_raw).get("content")
     if not isinstance(raw_content, str):
         raise ValueError("missing string choices[0].message.content")
     return raw_content, elapsed_ms

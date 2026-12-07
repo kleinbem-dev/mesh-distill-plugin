@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Dual-mode Mesh-LLM v3 plugin and standalone CLI for idle-GPU MoA distillation and bounded LoRA/DPO training"
 
 [lints]

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Core #3298 MoA capture ingestion, DPO pair mining, SHA-256 manifests, and durable job state"
 
 [lints]

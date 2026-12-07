@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ static SQL_FORBIDDEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const PY_RUNNER: &str = r#"
-import ast, builtins, json, os, resource, sys
+import ast, builtins, json, os, sys
 
 ALLOWED_IMPORTS = {
     "bisect","calendar","collections","copy","csv","datetime","decimal",
@@ -44,6 +45,7 @@ __import__("datetime").datetime.strptime("2026-01-01", "%Y-%m-%d")
 
 _result_fd = os.dup(1)
 os.dup2(2, 1)
+sys.stdout = sys.stderr
 
 def _emit(obj):
     data = json.dumps(obj).encode("utf-8")
@@ -51,11 +53,89 @@ def _emit(obj):
     os.close(_result_fd)
 
 try:
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-except (OSError, ValueError):
-    pass
+    import resource
+    for _lim_name, _bounds in (
+        ("RLIMIT_CPU", (2, 2)),
+        ("RLIMIT_AS", (256 * 1024 * 1024, 256 * 1024 * 1024)),
+        ("RLIMIT_FSIZE", (0, 0)),
+    ):
+        _lim = getattr(resource, _lim_name, None)
+        if _lim is not None:
+            try:
+                resource.setrlimit(_lim, _bounds)
+            except (OSError, ValueError):
+                pass
+except ImportError:
+    if sys.platform == "win32":
+        import ctypes
+
+        class _JobBasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JobExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JobBasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        _k32.CreateJobObjectW.restype = ctypes.c_void_p
+        _k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        _k32.SetInformationJobObject.restype = ctypes.c_int
+        _k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        _k32.AssignProcessToJobObject.restype = ctypes.c_int
+        _k32.GetCurrentProcess.argtypes = []
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _hjob = _k32.CreateJobObjectW(None, None)
+        _info = _JobExtendedLimit()
+        _info.BasicLimitInformation.LimitFlags = 0x00000100
+        _info.ProcessMemoryLimit = 256 * 1024 * 1024
+        if (
+            not _hjob
+            or not _k32.SetInformationJobObject(
+                _hjob, 9, ctypes.byref(_info), ctypes.sizeof(_info)
+            )
+            or not _k32.AssignProcessToJobObject(_hjob, _k32.GetCurrentProcess())
+        ):
+            raise RuntimeError(
+                f"failed to enforce Windows job memory limit: {ctypes.get_last_error()}"
+            )
+        del ctypes, _JobBasicLimit, _IoCounters, _JobExtendedLimit, _k32, _hjob, _info
+        for _mod in [
+            m for m in list(sys.modules) if m == "_ctypes" or m == "ctypes" or m.startswith("ctypes.")
+        ]:
+            sys.modules.pop(_mod, None)
+        del _mod
 
 FORBIDDEN_NAMES = {
     "__builtins__","__import__","__loader__","__spec__","breakpoint",
@@ -424,8 +504,10 @@ fn run_piped_with_timeout(
                 if let Some(t) = stdin_thr {
                     let _ = t.join();
                 }
-                let _ = out_thr.join();
-                let _ = err_thr.join();
+                // Do not join stdout/stderr reader threads on timeout: a forked
+                // grandchild holding the pipe open would block `read_to_end`.
+                drop(out_thr);
+                drop(err_thr);
                 return Err("execution timed out".to_string());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
@@ -442,16 +524,92 @@ fn run_piped_with_timeout(
     })
 }
 
-fn run_jq_case(expr: &str, input: &Value) -> Result<Value, String> {
-    let payload = serde_json::to_vec(input).map_err(|e| e.to_string())?;
-    let child = Command::new("jq")
-        .args(["-c", "--", expr])
-        .env_clear()
-        .stdin(Stdio::piped())
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn probe_verified_binary(
+    candidate: &std::path::Path,
+    probe_arg: &str,
+    expected_prefix: Option<&str>,
+) -> bool {
+    let Ok(child) = Command::new(candidate)
+        .arg(probe_arg)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("jq spawn failed: {e}"))?;
+    else {
+        return false;
+    };
+    let Ok(out) = run_piped_with_timeout(child, Vec::new(), PROBE_TIMEOUT) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    if let Some(prefix) = expected_prefix {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return stdout.trim_start().starts_with(prefix) || stderr.trim_start().starts_with(prefix);
+    }
+    true
+}
+
+fn resolve_verified_binary(
+    candidates: &[&str],
+    probe_arg: &str,
+    expected_prefix: Option<&str>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(path_os) = search_path {
+        let dirs: Vec<PathBuf> = std::env::split_paths(path_os).collect();
+        let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
+        for base in candidates {
+            for dir in &dirs {
+                for ext in exts {
+                    let full = dir.join(format!("{base}{ext}"));
+                    if full.is_file() && probe_verified_binary(&full, probe_arg, expected_prefix) {
+                        return std::path::absolute(&full).unwrap_or(full);
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from(candidates[0])
+}
+
+static JQ_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path_os = std::env::var_os("PATH");
+    resolve_verified_binary(&["jq"], "--version", None, path_os.as_deref())
+});
+static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path_os = std::env::var_os("PATH");
+    resolve_verified_binary(
+        &["python3", "python"],
+        "--version",
+        Some("Python 3."),
+        path_os.as_deref(),
+    )
+});
+
+fn apply_sandbox_env(cmd: &mut Command) {
+    cmd.env_clear();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "SystemDrive", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+fn run_jq_case(expr: &str, input: &Value) -> Result<Value, String> {
+    let payload = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(&*JQ_BIN);
+    cmd.args(["-c", "--", expr])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_sandbox_env(&mut cmd);
+    let child = cmd.spawn().map_err(|e| format!("jq spawn failed: {e}"))?;
 
     let output = run_piped_with_timeout(child, payload, EXEC_TIMEOUT)?;
     if !output.status.success() {
@@ -479,15 +637,16 @@ fn run_python_cases(code: &str, cases: &[ExecCase]) -> Result<Vec<Value>, (Strin
     let bytes = serde_json::to_vec(&payload).map_err(|e| (e.to_string(), false))?;
     let sandbox_dir =
         tempfile::tempdir().map_err(|e| (format!("python sandbox dir failed: {e}"), false))?;
-    let child = Command::new("python3")
-        .args(["-I", "-S", "-B", "-c", PY_RUNNER])
+    let mut cmd = Command::new(&*PYTHON_BIN);
+    cmd.args(["-I", "-S", "-B", "-c", PY_RUNNER])
         .current_dir(sandbox_dir.path())
-        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_sandbox_env(&mut cmd);
+    let child = cmd
         .spawn()
-        .map_err(|e| (format!("python3 spawn failed: {e}"), false))?;
+        .map_err(|e| (format!("python spawn failed: {e}"), false))?;
 
     let output = run_piped_with_timeout(child, bytes, EXEC_TIMEOUT).map_err(|e| (e, false))?;
     if !output.status.success() {
@@ -784,5 +943,109 @@ pub fn grade_exec_task(
         elapsed_ms: 0.0,
         checks,
         reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_env_clears_inherited_vars_and_resolver_skips_non_working_entries() {
+        let mut cmd = Command::new(&*PYTHON_BIN);
+        apply_sandbox_env(&mut cmd);
+        let out = cmd
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                "import os; print('PATH' in os.environ or 'HOME' in os.environ)",
+            ])
+            .output()
+            .expect("spawn sandboxed python");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "False");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_collision = dir.path().join("dir_entry");
+        std::fs::create_dir_all(dir_collision.join("jq")).expect("create dir collision");
+        let real_parent = JQ_BIN.parent().expect("jq parent").to_path_buf();
+        let joined = std::env::join_paths([dir_collision, real_parent]).expect("join_paths");
+        let resolved = resolve_verified_binary(&["jq"], "--version", None, Some(&joined));
+        assert!(resolved.is_file(), "resolved={}", resolved.display());
+        assert!(resolved.is_absolute(), "resolved={}", resolved.display());
+
+        // Relative PATH entries must resolve to an absolute path so `.current_dir(...)` works.
+        let rel_probe = resolve_verified_binary(
+            &["python3", "python"],
+            "--version",
+            Some("Python 3."),
+            Some(std::ffi::OsStr::new(".")),
+        );
+        if rel_probe.is_file() {
+            assert!(rel_probe.is_absolute());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolver_prefers_python3_over_earlier_python2_and_times_out_hung_probes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let early_py2_dir = dir.path().join("early_py2");
+        let hung_dir = dir.path().join("hung_dir");
+        std::fs::create_dir_all(&early_py2_dir).expect("early_py2");
+        std::fs::create_dir_all(&hung_dir).expect("hung_dir");
+
+        let fake_py2 = early_py2_dir.join("python");
+        std::fs::write(&fake_py2, "#!/bin/sh\necho 'Python 2.7.18' >&2\nexit 0\n")
+            .expect("write fake py2");
+        std::fs::set_permissions(&fake_py2, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake py2");
+
+        let hung_py3 = hung_dir.join("python3");
+        std::fs::write(&hung_py3, "#!/bin/sh\nsleep 30\n").expect("write hung py3");
+        std::fs::set_permissions(&hung_py3, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hung py3");
+
+        let real_py_parent = PYTHON_BIN.parent().expect("python parent").to_path_buf();
+        let joined =
+            std::env::join_paths([early_py2_dir, hung_dir, real_py_parent]).expect("join_paths");
+        let started = Instant::now();
+        let resolved = resolve_verified_binary(
+            &["python3", "python"],
+            "--version",
+            Some("Python 3."),
+            Some(&joined),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "hung probe with forked child must time out promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_ne!(resolved, fake_py2);
+        assert_ne!(resolved, hung_py3);
+        assert!(resolved.is_absolute());
+        assert!(resolved.is_file());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn python_sandbox_enforces_256_mib_memory_cap() {
+        let cases = vec![ExecCase {
+            input: Some(serde_json::json!(1)),
+            setup_sql: None,
+            expected: serde_json::json!(1),
+        }];
+        let err = run_python_cases(
+            "def solve(data):\n    buf = bytearray(320 * 1024 * 1024)\n    return len(buf)\n",
+            &cases,
+        )
+        .expect_err("allocation above 256 MiB cap must fail");
+        assert!(
+            err.0.contains("MemoryError"),
+            "expected MemoryError, got: {err:?}"
+        );
     }
 }

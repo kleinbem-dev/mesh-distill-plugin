@@ -6,7 +6,7 @@ import argparse
 import json
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .grade import evaluate_go_no_go, format_comparison, load_tasks
 from .schema import normalize_prompt
@@ -319,9 +319,12 @@ def stage_model_repo(
             if k in am and am[k] is not None:
                 am[k] = _basename(am[k])
         if isinstance(am.get("commands"), dict):
+            cmds_dict = cast(dict[str, object], am["commands"])
             am["commands"] = {
-                ck: [_basename(arg) for arg in cv] if isinstance(cv, list) else cv
-                for ck, cv in am["commands"].items()
+                ck: [_basename(str(arg)) for arg in cast(list[object], cv)]
+                if isinstance(cv, list)
+                else cv
+                for ck, cv in cmds_dict.items()
             }
         (out_dir / "artifact-manifest.json").write_text(
             json.dumps(am, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
