@@ -34,11 +34,23 @@ pub struct PluginArgs {
     pub jobs_dir: PathBuf,
 
     /// Python interpreter used for isolated `QLoRA`/DPO GPU worker subprocesses.
-    #[arg(
-        long,
-        global = true,
-        env = "MESH_DISTILL_WORKER_PYTHON",
-        default_value = "python3"
+    #[cfg_attr(
+        windows,
+        arg(
+            long,
+            global = true,
+            env = "MESH_DISTILL_WORKER_PYTHON",
+            default_value = "python"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        arg(
+            long,
+            global = true,
+            env = "MESH_DISTILL_WORKER_PYTHON",
+            default_value = "python3"
+        )
     )]
     pub worker_python: PathBuf,
 

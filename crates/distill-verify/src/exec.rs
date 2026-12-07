@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ static SQL_FORBIDDEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const PY_RUNNER: &str = r#"
-import ast, builtins, json, os, resource, sys
+import ast, builtins, json, os, sys
 
 ALLOWED_IMPORTS = {
     "bisect","calendar","collections","copy","csv","datetime","decimal",
@@ -44,6 +45,7 @@ __import__("datetime").datetime.strptime("2026-01-01", "%Y-%m-%d")
 
 _result_fd = os.dup(1)
 os.dup2(2, 1)
+sys.stdout = sys.stderr
 
 def _emit(obj):
     data = json.dumps(obj).encode("utf-8")
@@ -51,10 +53,19 @@ def _emit(obj):
     os.close(_result_fd)
 
 try:
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-except (OSError, ValueError):
+    import resource
+    for _lim_name, _bounds in (
+        ("RLIMIT_CPU", (2, 2)),
+        ("RLIMIT_AS", (256 * 1024 * 1024, 256 * 1024 * 1024)),
+        ("RLIMIT_FSIZE", (0, 0)),
+    ):
+        _lim = getattr(resource, _lim_name, None)
+        if _lim is not None:
+            try:
+                resource.setrlimit(_lim, _bounds)
+            except (OSError, ValueError):
+                pass
+except ImportError:
     pass
 
 FORBIDDEN_NAMES = {
@@ -442,16 +453,68 @@ fn run_piped_with_timeout(
     })
 }
 
+fn resolve_verified_binary(
+    candidates: &[&str],
+    probe_arg: &str,
+    search_path: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(path_os) = search_path {
+        let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
+        for dir in std::env::split_paths(path_os) {
+            for base in candidates {
+                for ext in exts {
+                    let full = dir.join(format!("{base}{ext}"));
+                    if full.is_file()
+                        && Command::new(&full)
+                            .arg(probe_arg)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    {
+                        return full;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from(candidates[0])
+}
+
+static JQ_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path_os = std::env::var_os("PATH");
+    resolve_verified_binary(&["jq"], "--version", path_os.as_deref())
+});
+static PYTHON_BIN: LazyLock<PathBuf> = LazyLock::new(|| {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    let path_os = std::env::var_os("PATH");
+    resolve_verified_binary(candidates, "--version", path_os.as_deref())
+});
+
+fn apply_sandbox_env(cmd: &mut Command) {
+    cmd.env_clear();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "SystemDrive", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
 fn run_jq_case(expr: &str, input: &Value) -> Result<Value, String> {
     let payload = serde_json::to_vec(input).map_err(|e| e.to_string())?;
-    let child = Command::new("jq")
-        .args(["-c", "--", expr])
-        .env_clear()
+    let mut cmd = Command::new(&*JQ_BIN);
+    cmd.args(["-c", "--", expr])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("jq spawn failed: {e}"))?;
+        .stderr(Stdio::piped());
+    apply_sandbox_env(&mut cmd);
+    let child = cmd.spawn().map_err(|e| format!("jq spawn failed: {e}"))?;
 
     let output = run_piped_with_timeout(child, payload, EXEC_TIMEOUT)?;
     if !output.status.success() {
@@ -479,15 +542,16 @@ fn run_python_cases(code: &str, cases: &[ExecCase]) -> Result<Vec<Value>, (Strin
     let bytes = serde_json::to_vec(&payload).map_err(|e| (e.to_string(), false))?;
     let sandbox_dir =
         tempfile::tempdir().map_err(|e| (format!("python sandbox dir failed: {e}"), false))?;
-    let child = Command::new("python3")
-        .args(["-I", "-S", "-B", "-c", PY_RUNNER])
+    let mut cmd = Command::new(&*PYTHON_BIN);
+    cmd.args(["-I", "-S", "-B", "-c", PY_RUNNER])
         .current_dir(sandbox_dir.path())
-        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_sandbox_env(&mut cmd);
+    let child = cmd
         .spawn()
-        .map_err(|e| (format!("python3 spawn failed: {e}"), false))?;
+        .map_err(|e| (format!("python spawn failed: {e}"), false))?;
 
     let output = run_piped_with_timeout(child, bytes, EXEC_TIMEOUT).map_err(|e| (e, false))?;
     if !output.status.success() {
@@ -784,5 +848,35 @@ pub fn grade_exec_task(
         elapsed_ms: 0.0,
         checks,
         reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_env_clears_inherited_vars_and_resolver_skips_non_working_entries() {
+        let mut cmd = Command::new(&*PYTHON_BIN);
+        apply_sandbox_env(&mut cmd);
+        let out = cmd
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                "import os; print('PATH' in os.environ or 'HOME' in os.environ)",
+            ])
+            .output()
+            .expect("spawn sandboxed python");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "False");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_collision = dir.path().join("dir_entry");
+        std::fs::create_dir_all(dir_collision.join("jq")).expect("create dir collision");
+        let real_parent = JQ_BIN.parent().expect("jq parent").to_path_buf();
+        let joined = std::env::join_paths([dir_collision, real_parent]).expect("join_paths");
+        let resolved = resolve_verified_binary(&["jq"], "--version", Some(&joined));
+        assert!(resolved.is_file(), "resolved={}", resolved.display());
     }
 }

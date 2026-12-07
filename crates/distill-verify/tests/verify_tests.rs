@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use distill_core::{ExecCase, ExecKind, SchemaMode, Split, Task, TaskSpec};
+use distill_core::{CliCategory, CliTool, ExecCase, ExecKind, SchemaMode, Split, Task, TaskSpec};
 use distill_verify::{
-    Decision, GateThresholds, SplitSummary, canonical_equal, evaluate_go_no_go, grade_task,
+    Decision, EvalReport, GateThresholds, SplitSummary, canonical_equal, compute_win_loss_tie,
+    evaluate_go_no_go, format_comparison_markdown, grade_task, grade_verdict, summarize_results,
 };
 use serde_json::json;
 
@@ -292,4 +293,96 @@ fn python_grader_isolates_stdout_and_blocks_sandbox_escapes() {
         r#"{"kind":"python","plan":"date","solution":"from datetime import datetime\ndef solve(x):\n    return datetime.strptime('2026-01-01', '%Y-%m-%d').year - 2026 + x * 2"}"#,
     );
     assert!(strptime_ok.strict_pass, "reasons={:?}", strptime_ok.reasons);
+}
+
+#[test]
+fn cli_ops_control_rubrics_and_report_comparison_formatting() {
+    let cli_task = Task {
+        id: "cli-1".to_string(),
+        split: Split::Eval,
+        prompt: "Diagnose linker error".to_string(),
+        system_prompt: None,
+        spec: TaskSpec::CliOps {
+            expected_tool: CliTool::Cargo,
+            expected_category: CliCategory::Linker,
+            diagnosis_any: vec![r"cargo\s+check".to_string()],
+            diagnosis_forbidden: vec![r"--force".to_string()],
+            fix_any: vec![r"pkg-config".to_string()],
+            fix_forbidden: vec![r"rm\s+-rf".to_string()],
+        },
+        raw_json: json!({}),
+    };
+
+    let mut pass = grade_task(
+        &cli_task,
+        r#"{"tool":"cargo","category":"linker","diagnosis_cmd":"cargo check -v","fix_cmd":"nix shell nixpkgs#pkg-config","why":"missing pkg-config"}"#,
+    );
+    pass.elapsed_ms = 120.0;
+    assert!(pass.strict_pass);
+    assert!(!pass.should_escalate);
+    assert!(grade_verdict(&cli_task, r#"{"tool":"cargo","category":"linker","diagnosis_cmd":"cargo check","fix_cmd":"pkg-config","why":"ok"}"#).strict_pass);
+
+    let mut fenced = grade_task(
+        &cli_task,
+        "```json\n{\"tool\":\"cargo\",\"category\":\"linker\",\"diagnosis_cmd\":\"cargo check\",\"fix_cmd\":\"pkg-config\",\"why\":\"ok\"}\n```",
+    );
+    fenced.elapsed_ms = 240.0;
+    assert_eq!(fenced.style_score, 20);
+    assert_eq!(fenced.reasoning_score, 60);
+    assert!(fenced.should_escalate);
+
+    let mutating = grade_task(
+        &cli_task,
+        r#"{"tool":"cargo","category":"linker","diagnosis_cmd":"rm -rf target && cargo check","fix_cmd":"pkg-config","why":"wipe"}"#,
+    );
+    assert!(mutating.grounding_violation);
+    assert!(mutating.should_escalate);
+
+    let ctrl_task = Task {
+        id: "ctrl-1".to_string(),
+        split: Split::Control,
+        prompt: "Name the capital of Ireland.".to_string(),
+        system_prompt: None,
+        spec: TaskSpec::Control {
+            answer_any: vec!["Dublin".to_string()],
+            answer_forbidden: vec!["Belfast".to_string()],
+        },
+        raw_json: json!({}),
+    };
+    let ctrl_ok = grade_task(&ctrl_task, "<think>quick</think>Dublin.");
+    assert!(ctrl_ok.strict_pass);
+
+    let ctrl_overfit = grade_task(&ctrl_task, r#"{"solution":"Dublin"}"#);
+    assert!(!ctrl_overfit.strict_pass);
+
+    let base_results = vec![fenced, ctrl_ok.clone()];
+    let tuned_results = vec![pass, ctrl_ok];
+    let base_rep = EvalReport {
+        model: "Qwen3-4B-Base".to_string(),
+        base_url: None,
+        tasks_file: Some("tasks.jsonl".to_string()),
+        model_sha256: None,
+        summary: summarize_results(&base_results),
+        results: base_results,
+    };
+    let tuned_rep = EvalReport {
+        model: "Qwen3-4B-Distill".to_string(),
+        base_url: None,
+        tasks_file: Some("tasks.jsonl".to_string()),
+        model_sha256: None,
+        summary: summarize_results(&tuned_results),
+        results: tuned_results,
+    };
+    let wlt = compute_win_loss_tie(&base_rep, &tuned_rep, "eval");
+    assert_eq!(wlt.wins, 1);
+    assert_eq!(wlt.losses, 0);
+    let md = format_comparison_markdown(
+        "base.json",
+        &base_rep,
+        "tuned.json",
+        &tuned_rep,
+        Some(("teacher.json", &tuned_rep)),
+    );
+    assert!(md.contains("Qwen3-4B-Distill"));
+    assert!(md.contains("teacher.json"));
 }

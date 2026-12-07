@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import re
 import shutil
 import sqlite3
@@ -89,7 +90,7 @@ _PY_FORBIDDEN_ATTRS = frozenset(
 )
 
 _PY_RUNNER_SCRIPT = r"""
-import builtins, json, os, resource, sys
+import builtins, json, os, sys
 
 ALLOWED_IMPORTS = {
     "bisect","calendar","collections","copy","csv","datetime","decimal",
@@ -103,16 +104,26 @@ __import__("datetime").datetime.strptime("2026-01-01", "%Y-%m-%d")
 
 _result_fd = os.dup(1)
 os.dup2(2, 1)
+sys.stdout = sys.stderr
 
 def _emit(obj):
     os.write(_result_fd, json.dumps(obj).encode("utf-8"))
     os.close(_result_fd)
 
 try:
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-except (OSError, ValueError):
+    import resource
+    for _lim_name, _bounds in (
+        ("RLIMIT_CPU", (2, 2)),
+        ("RLIMIT_AS", (256 * 1024 * 1024, 256 * 1024 * 1024)),
+        ("RLIMIT_FSIZE", (0, 0)),
+    ):
+        _lim = getattr(resource, _lim_name, None)
+        if _lim is not None:
+            try:
+                resource.setrlimit(_lim, _bounds)
+            except (OSError, ValueError):
+                pass
+except ImportError:
     pass
 
 FORBIDDEN_NAMES = {
@@ -346,6 +357,14 @@ def _check_jq_safety(expr: str) -> str | None:
     return None
 
 
+def _sandbox_env() -> dict[str, str]:
+    if sys.platform == "win32":
+        return {
+            k: os.environ[k] for k in ("SystemRoot", "SystemDrive", "WINDIR") if k in os.environ
+        }
+    return {}
+
+
 def _run_jq_case(expr: str, input_data: Any) -> tuple[bool, Any, str | None]:
     jq_bin = shutil.which("jq")
     if jq_bin is None:
@@ -357,7 +376,7 @@ def _run_jq_case(expr: str, input_data: Any) -> tuple[bool, Any, str | None]:
             text=True,
             capture_output=True,
             timeout=_EXEC_TIMEOUT_S,
-            env={},
+            env=_sandbox_env(),
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -415,7 +434,7 @@ def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], st
                 capture_output=True,
                 timeout=_EXEC_TIMEOUT_S,
                 cwd=sandbox_cwd,
-                env={},
+                env=_sandbox_env(),
                 check=False,
             )
     except subprocess.TimeoutExpired:

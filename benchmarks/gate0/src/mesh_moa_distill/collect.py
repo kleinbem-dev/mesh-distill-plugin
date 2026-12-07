@@ -7,11 +7,10 @@ import json
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .grade import grade_task, load_tasks
 from .schema import build_task_messages, validate_http_url
@@ -133,13 +132,16 @@ def main(argv: list[str] | None = None) -> int:
                         max_tokens=args.max_tokens,
                         timeout=args.timeout,
                     )
-                    choices = body.get("choices")
-                    msg = (
-                        choices[0].get("message")
-                        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
-                        else None
-                    )
-                    content = str((msg.get("content") if isinstance(msg, dict) else None) or "")
+                    choices_raw = body.get("choices")
+                    content = ""
+                    if isinstance(choices_raw, list) and choices_raw:
+                        c0 = cast(list[object], choices_raw)[0]
+                        if isinstance(c0, dict):
+                            msg_raw = cast(dict[str, object], c0).get("message")
+                            if isinstance(msg_raw, dict):
+                                raw_c = cast(dict[str, object], msg_raw).get("content")
+                                if isinstance(raw_c, str):
+                                    content = raw_c
                     graded = grade_task(task, content)
                     reducer_used = moa_headers.get("x-moa-reducer", "").lower() == "true"
                     event = {

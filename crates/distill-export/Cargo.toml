@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "GGUF conversion/quantization plans, gate-enforced atomic promotion, and sanitized Hugging Face staging"
 
 [lints]
