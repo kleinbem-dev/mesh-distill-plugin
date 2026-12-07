@@ -204,6 +204,7 @@ pub struct PreparedDpoRow {
 struct GradeCandidate {
     text: String,
     verdict: GradeVerdict,
+    original_verdict: GradeVerdict,
 }
 
 fn canonicalize_verified_exec<F>(task: &Task, raw_text: &str, evaluate_fn: &mut F) -> GradeCandidate
@@ -221,6 +222,7 @@ where
         return GradeCandidate {
             text: cleaned,
             verdict,
+            original_verdict: verdict,
         };
     }
     if let ParseJsonOutcome::WrappedObject { object, .. } = parse_strict_json_object(&cleaned)
@@ -230,11 +232,13 @@ where
         return GradeCandidate {
             text: canonical,
             verdict: canonical_verdict,
+            original_verdict: verdict,
         };
     }
     GradeCandidate {
         text: cleaned,
         verdict,
+        original_verdict: verdict,
     }
 }
 
@@ -288,10 +292,8 @@ where
                     final_content = cand.text;
                     selected_source = "final_canonicalized".to_string();
                     cand.verdict
-                } else if cand.text == final_content {
-                    cand.verdict
                 } else {
-                    evaluate_fn(task, &final_content)
+                    cand.original_verdict
                 }
             } else {
                 evaluate_fn(task, &final_content)
@@ -380,10 +382,11 @@ where
         if draft_text.is_empty() || draft_text == chosen_text {
             continue;
         }
-        if canonicalize_verified_exec(task, &draft_text, evaluate_fn).text == chosen_text {
+        let cand = canonicalize_verified_exec(task, &draft_text, evaluate_fn);
+        if cand.text == chosen_text {
             continue;
         }
-        let dg = evaluate_fn(task, &draft_text);
+        let dg = cand.original_verdict;
         if dg.score < winner.score && best_rej.as_ref().is_none_or(|b| dg.score > b.0) {
             let rej_model = draft_obj
                 .get("model")

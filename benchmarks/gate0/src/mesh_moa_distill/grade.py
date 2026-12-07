@@ -231,12 +231,18 @@ def load_tasks(path: Path, splits: set[str] | None = None) -> list[dict[str, Any
             task = json.loads(line)
             if "id" not in task or "split" not in task or "prompt" not in task:
                 raise ValueError(f"{path}:{line_no}: missing required task metadata")
-            task_id = str(task["id"]).strip()
-            if not task_id or not str(task["prompt"]).strip():
-                raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty")
-            if task_id in seen_ids:
-                raise ValueError(f"{path}:{line_no}: duplicate task id {task_id!r}")
-            seen_ids.add(task_id)
+            raw_id = task["id"]
+            raw_prompt = task["prompt"]
+            if (
+                not isinstance(raw_id, str)
+                or not raw_id.strip()
+                or not isinstance(raw_prompt, str)
+                or not raw_prompt.strip()
+            ):
+                raise ValueError(f"{path}:{line_no}: task id and prompt must be non-empty strings")
+            if raw_id in seen_ids:
+                raise ValueError(f"{path}:{line_no}: duplicate task id {raw_id!r}")
+            seen_ids.add(raw_id)
             for field in regex_fields:
                 for pat in task.get(field, []) or []:
                     try:
@@ -380,8 +386,10 @@ def chat_completion(
         if isinstance(choices, list) and choices and isinstance(choices[0], dict)
         else None
     )
-    content = (msg.get("content") if isinstance(msg, dict) else None) or ""
-    return str(content), elapsed_ms
+    raw_content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(raw_content, str):
+        raise ValueError("missing string choices[0].message.content")
+    return raw_content, elapsed_ms
 
 
 def format_comparison(base_path: Path, after_path: Path, teacher_path: Path | None = None) -> str:

@@ -106,6 +106,7 @@ struct SupervisorInner {
     active_inferences: BTreeSet<u64>,
     running: Option<RunningWorker>,
     admitting: Option<JobId>,
+    finalizing: BTreeSet<JobId>,
     cancel_admitting: bool,
     preemptions_total: u64,
     preempt_policy: PreemptPolicy,
@@ -118,6 +119,7 @@ pub struct TrainerSupervisor {
     worker_python: PathBuf,
     worker_script: PathBuf,
     inner: Arc<Mutex<SupervisorInner>>,
+    finalizing_notify: Arc<tokio::sync::Notify>,
 }
 
 const _: () = {
@@ -153,10 +155,12 @@ impl TrainerSupervisor {
                 active_inferences: BTreeSet::new(),
                 running: None,
                 admitting: None,
+                finalizing: BTreeSet::new(),
                 cancel_admitting: false,
                 preemptions_total: 0,
                 preempt_policy,
             })),
+            finalizing_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -194,7 +198,41 @@ impl TrainerSupervisor {
             .as_mut()
             .and_then(|w| w.child.try_wait().ok().flatten())?;
         let done = guard.running.take()?;
+        guard.finalizing.insert(done.job_id.clone());
         Some((done.job_id, finished_status))
+    }
+
+    async fn finalize_exited_worker(&self, job_id: JobId, exit_status: std::process::ExitStatus) {
+        let (phase, detail) = if exit_status.success() {
+            (
+                JobPhase::Succeeded,
+                "isolated trainer worker completed".to_string(),
+            )
+        } else {
+            (
+                JobPhase::Failed,
+                format!("trainer worker exited with {exit_status}"),
+            )
+        };
+        self.persist_transition(job_id.clone(), phase, detail).await;
+        {
+            let mut guard = self.inner.lock().await;
+            guard.finalizing.remove(&job_id);
+        }
+        self.finalizing_notify.notify_waiters();
+    }
+
+    async fn wait_for_finalizing(&self, id: &JobId) {
+        loop {
+            let notified = self.finalizing_notify.notified();
+            {
+                let guard = self.inner.lock().await;
+                if !guard.finalizing.contains(id) {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     async fn reap_finished_if_any(&self) {
@@ -203,21 +241,7 @@ impl TrainerSupervisor {
             Self::take_finished_locked(&mut guard)
         };
         if let Some((job_id, exit_status)) = finished {
-            if exit_status.success() {
-                self.persist_transition(
-                    job_id,
-                    JobPhase::Succeeded,
-                    "isolated trainer worker completed".to_string(),
-                )
-                .await;
-            } else {
-                self.persist_transition(
-                    job_id,
-                    JobPhase::Failed,
-                    format!("trainer worker exited with {exit_status}"),
-                )
-                .await;
-            }
+            self.finalize_exited_worker(job_id, exit_status).await;
         }
     }
 
@@ -279,7 +303,8 @@ impl TrainerSupervisor {
             active_inference_count: guard.active_inferences.len(),
             idle_gpu: guard.active_inferences.is_empty()
                 && guard.running.is_none()
-                && guard.admitting.is_none(),
+                && guard.admitting.is_none()
+                && guard.finalizing.is_empty(),
             active_job_id: guard.running.as_ref().map(|w| w.job_id.clone()),
             active_worker_pid: guard.running.as_ref().and_then(|w| w.pid),
             preemptions_total: guard.preemptions_total,
@@ -294,18 +319,7 @@ impl TrainerSupervisor {
             let mut guard = self.inner.lock().await;
             if let Some((job_id, exit_status)) = Self::take_finished_locked(&mut guard) {
                 drop(guard);
-                let (phase, detail) = if exit_status.success() {
-                    (
-                        JobPhase::Succeeded,
-                        "isolated trainer worker completed".to_string(),
-                    )
-                } else {
-                    (
-                        JobPhase::Failed,
-                        format!("trainer worker exited with {exit_status}"),
-                    )
-                };
-                self.persist_transition(job_id, phase, detail).await;
+                self.finalize_exited_worker(job_id, exit_status).await;
                 return None;
             }
             let w = guard.running.take()?;
@@ -329,15 +343,23 @@ impl TrainerSupervisor {
     /// Returns [`SupervisorError`] if the job does not exist or is already terminal.
     pub async fn cancel(&self, id: &JobId) -> Result<JobRecord, SupervisorError> {
         self.reap_finished_if_any().await;
+        self.wait_for_finalizing(id).await;
         let active_match = {
             let mut guard = self.inner.lock().await;
-            if guard.admitting.as_ref() == Some(id) {
-                guard.cancel_admitting = true;
-            }
-            if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
-                guard.running.take()
-            } else {
+            if let Some((fin_id, exit_status)) = Self::take_finished_locked(&mut guard) {
+                drop(guard);
+                self.finalize_exited_worker(fin_id, exit_status).await;
+                self.wait_for_finalizing(id).await;
                 None
+            } else {
+                if guard.admitting.as_ref() == Some(id) {
+                    guard.cancel_admitting = true;
+                }
+                if guard.running.as_ref().is_some_and(|w| &w.job_id == id) {
+                    guard.running.take()
+                } else {
+                    None
+                }
             }
         };
         if let Some(worker) = active_match {

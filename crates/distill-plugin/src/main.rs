@@ -236,6 +236,7 @@ fn cmd_promote(
     base_report: &Path,
     tuned_report: &Path,
     slot_dir: &Path,
+    allow_unverified_digest: bool,
 ) -> Result<()> {
     let base_rep = load_report(base_report)?;
     let tuned_rep = load_report(tuned_report)?;
@@ -257,6 +258,12 @@ fn cmd_promote(
                 tuned_report.display()
             );
         }
+    }
+    if !allow_unverified_digest && tuned_rep.model_sha256.is_none() {
+        bail!(
+            "refusing promotion: tuned report ({}) has no `model_sha256` binding; record it via `mesh-distill grade --model-gguf <PATH>` or pass `--allow-unverified-digest`",
+            tuned_report.display()
+        );
     }
     let verdict = evaluate_go_no_go(
         &base_rep.summary,
@@ -322,6 +329,26 @@ fn cmd_export_plan(
     Ok(())
 }
 
+fn cmd_grade(splits: &str, opts: &GradeEndpointOptions<'_>, out: &Path) -> Result<()> {
+    let parsed_splits: Vec<Split> = splits
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Split::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if parsed_splits.is_empty() {
+        bail!("--splits must name at least one split");
+    }
+    let resolved = GradeEndpointOptions {
+        splits: &parsed_splits,
+        ..*opts
+    };
+    let report = evaluate_endpoint(&resolved)?;
+    write_eval_report(&report, out)?;
+    println!("{}", serde_json::to_string_pretty(&report.summary)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -360,35 +387,27 @@ fn main() -> Result<()> {
         Some(Command::Grade {
             base_url,
             model,
+            model_gguf,
             tasks,
             splits,
             max_tokens,
             timeout_secs,
             api_key,
             out,
-        }) => {
-            let parsed_splits: Vec<Split> = splits
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(Split::from_str)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            if parsed_splits.is_empty() {
-                bail!("--splits must name at least one split");
-            }
-            let report = evaluate_endpoint(&GradeEndpointOptions {
+        }) => cmd_grade(
+            &splits,
+            &GradeEndpointOptions {
                 base_url: &base_url,
                 model: &model,
+                model_gguf: model_gguf.as_deref(),
                 tasks_path: &tasks,
-                splits: &parsed_splits,
+                splits: &[],
                 max_tokens,
                 timeout_secs,
                 api_key: api_key.as_deref(),
-            })?;
-            write_eval_report(&report, &out)?;
-            println!("{}", serde_json::to_string_pretty(&report.summary)?);
-            Ok(())
-        }
+            },
+            &out,
+        ),
         Some(Command::Compare {
             base,
             tuned,
@@ -413,7 +432,14 @@ fn main() -> Result<()> {
             base_report,
             tuned_report,
             slot_dir,
-        }) => cmd_promote(&candidate_gguf, &base_report, &tuned_report, &slot_dir),
+            allow_unverified_digest,
+        }) => cmd_promote(
+            &candidate_gguf,
+            &base_report,
+            &tuned_report,
+            &slot_dir,
+            allow_unverified_digest,
+        ),
         Some(Command::Rollback { slot_dir }) => {
             let slot = rollback_promotion(slot_dir)?;
             println!("{}", serde_json::to_string_pretty(&slot)?);

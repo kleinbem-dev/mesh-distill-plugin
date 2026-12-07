@@ -66,37 +66,64 @@ fn parse_meminfo_kb(contents: &str, key: &str) -> Option<u64> {
     None
 }
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+fn kill_probe_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `child` was spawned with `process_group(0)` so `-pgid` signals its isolated probe group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_probe_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
     let out_pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = out_pipe {
             let _ = p.take(64 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = tx.send(buf);
     });
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
+                kill_probe_group(&mut child);
+                let _ = rx.recv_timeout(Duration::from_millis(50));
                 return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return None,
+            Err(_) => {
+                kill_probe_group(&mut child);
+                return None;
+            }
         }
     };
-    let bytes = reader.join().ok()?;
+    let remaining = PROBE_TIMEOUT
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let Ok(bytes) = rx.recv_timeout(remaining) else {
+        kill_probe_group(&mut child);
+        return None;
+    };
     if !status.success() {
         return None;
     }
@@ -112,13 +139,16 @@ fn cmd_first_line(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn cmd_exists(program: &str, arg: &str) -> bool {
-    let Ok(mut child) = Command::new(program)
-        .arg(arg)
+    let mut cmd = Command::new(program);
+    cmd.arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
     let start = Instant::now();
@@ -126,8 +156,7 @@ fn cmd_exists(program: &str, arg: &str) -> bool {
         match child.try_wait() {
             Ok(Some(_)) => return true,
             Ok(None) if start.elapsed() >= PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_probe_group(&mut child);
                 return true;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),

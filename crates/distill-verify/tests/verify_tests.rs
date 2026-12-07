@@ -115,6 +115,15 @@ fn jq_grader_allows_dot_env_property_but_blocks_host_env_builtin() {
         r#"{"kind":"jq","plan":"leak","solution":"env.HOME"}"#,
     );
     assert!(blocked.grounding_violation);
+
+    let interp_blocked = grade_task(
+        &task,
+        r#"{"kind":"jq","plan":"interp leak","solution":"(\"\\(env)\" | empty), .env"}"#,
+    );
+    assert!(
+        interp_blocked.grounding_violation,
+        "jq string interpolation \\(env) must be caught as grounding_violation"
+    );
 }
 
 #[test]
@@ -277,4 +286,10 @@ fn python_grader_isolates_stdout_and_blocks_sandbox_escapes() {
     );
     assert!(!op_escape.strict_pass);
     assert!(op_escape.grounding_violation);
+
+    let strptime_ok = grade_task(
+        &py_task,
+        r#"{"kind":"python","plan":"date","solution":"from datetime import datetime\ndef solve(x):\n    return datetime.strptime('2026-01-01', '%Y-%m-%d').year - 2026 + x * 2"}"#,
+    );
+    assert!(strptime_ok.strict_pass, "reasons={:?}", strptime_ok.reasons);
 }

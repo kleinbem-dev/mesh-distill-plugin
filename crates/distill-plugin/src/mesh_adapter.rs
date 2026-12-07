@@ -391,7 +391,12 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                     let rec = tokio::task::spawn_blocking(move || store.plan(spec))
                         .await
                         .map_err(|e| PluginError::internal(format!("plan_job join failed: {e}")))?
-                        .map_err(|e| PluginError::invalid_params(e.to_string()))?;
+                        .map_err(|e| match e {
+                            distill_core::JobError::InvalidSpec(msg) => {
+                                PluginError::invalid_params(msg)
+                            }
+                            other => PluginError::internal(other.to_string()),
+                        })?;
                     serde_json::to_value(rec).map_err(|e| PluginError::internal(e.to_string()))
                 })
             },

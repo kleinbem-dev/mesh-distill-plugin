@@ -82,6 +82,37 @@ pub struct GgufHeaderSummary {
     pub metadata_kv_count: u64,
 }
 
+const fn ggml_type_layout(ggml_type: u32) -> Option<(u64, u64)> {
+    match ggml_type {
+        0 | 26 => Some((1, 4)),
+        1 | 25 | 30 => Some((1, 2)),
+        2 | 20 => Some((32, 18)),
+        3 => Some((32, 20)),
+        6 => Some((32, 22)),
+        7 => Some((32, 24)),
+        8 => Some((32, 34)),
+        9 => Some((32, 36)),
+        10 => Some((256, 84)),
+        11 | 21 => Some((256, 110)),
+        12 => Some((256, 144)),
+        13 => Some((256, 176)),
+        14 => Some((256, 210)),
+        15 => Some((256, 292)),
+        16 | 35 => Some((256, 66)),
+        17 => Some((256, 74)),
+        18 => Some((256, 98)),
+        19 => Some((256, 50)),
+        22 => Some((256, 82)),
+        23 => Some((256, 136)),
+        24 => Some((1, 1)),
+        27 | 28 => Some((1, 8)),
+        29 => Some((256, 56)),
+        34 => Some((256, 54)),
+        39 => Some((32, 17)),
+        _ => None,
+    }
+}
+
 struct GgufTableReader<R> {
     reader: R,
     pos: u64,
@@ -262,12 +293,11 @@ impl<R: Read + Seek> GgufTableReader<R> {
             }),
         }
     }
-    fn verify_tables_and_payload(
+    fn read_alignment_from_metadata(
         &mut self,
         metadata_kv_count: u64,
-        tensor_count: u64,
         file_len: u64,
-    ) -> Result<(), ExportError> {
+    ) -> Result<u64, ExportError> {
         let mut alignment: u64 = 32;
         for _ in 0..metadata_kv_count {
             let key = self.read_small_string(65_536)?;
@@ -289,6 +319,16 @@ impl<R: Read + Seek> GgufTableReader<R> {
                 alignment = u64::from(align_val);
             }
         }
+        Ok(alignment)
+    }
+
+    fn verify_tables_and_payload(
+        &mut self,
+        metadata_kv_count: u64,
+        tensor_count: u64,
+        file_len: u64,
+    ) -> Result<(), ExportError> {
+        let alignment = self.read_alignment_from_metadata(metadata_kv_count, file_len)?;
 
         let mut min_payload_bytes: u64 = 0;
         for _ in 0..tensor_count {
@@ -306,28 +346,62 @@ impl<R: Read + Seek> GgufTableReader<R> {
                     reason: format!("GGUF tensor `{name}` has {n_dims} dims (> 8)"),
                 });
             }
+            let mut dims = Vec::with_capacity(usize::try_from(n_dims).unwrap_or(0));
             let mut elems: u64 = 1;
             for _ in 0..n_dims {
-                elems = elems.saturating_mul(self.read_u64()?);
+                let d = self.read_u64()?;
+                dims.push(d);
+                elems = elems
+                    .checked_mul(d)
+                    .ok_or_else(|| ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: format!("GGUF tensor `{name}` element count overflow"),
+                    })?;
             }
             let ggml_type = self.read_u32()?;
-            if ggml_type > 64 {
+            let Some((block_elems, type_bytes)) = ggml_type_layout(ggml_type) else {
                 return Err(ExportError::InvalidGguf {
                     path: self.path.clone(),
-                    reason: format!("GGUF tensor `{name}` has unknown ggml_type {ggml_type}"),
+                    reason: format!("GGUF tensor `{name}` has unsupported ggml_type {ggml_type}"),
+                });
+            };
+            if let Some(&ne0) = dims.first()
+                && elems > 0
+                && !ne0.is_multiple_of(block_elems)
+            {
+                return Err(ExportError::InvalidGguf {
+                    path: self.path.clone(),
+                    reason: format!(
+                        "GGUF tensor `{name}` dim0={ne0} is not divisible by block size {block_elems}"
+                    ),
                 });
             }
+            let tensor_bytes = if n_dims == 0 {
+                0
+            } else {
+                (elems / block_elems)
+                    .checked_mul(type_bytes)
+                    .ok_or_else(|| ExportError::InvalidGguf {
+                        path: self.path.clone(),
+                        reason: format!("GGUF tensor `{name}` byte size overflow"),
+                    })?
+            };
             let rel_offset = self.read_u64()?;
-            let min_tensor_end = if elems > 0 {
+            if !rel_offset.is_multiple_of(alignment) {
+                return Err(ExportError::InvalidGguf {
+                    path: self.path.clone(),
+                    reason: format!(
+                        "GGUF tensor `{name}` relative offset {rel_offset} is not aligned to {alignment}"
+                    ),
+                });
+            }
+            let min_tensor_end =
                 rel_offset
-                    .checked_add(1)
+                    .checked_add(tensor_bytes)
                     .ok_or_else(|| ExportError::InvalidGguf {
                         path: self.path.clone(),
                         reason: format!("GGUF tensor `{name}` offset overflow"),
-                    })?
-            } else {
-                rel_offset
-            };
+                    })?;
             min_payload_bytes = min_payload_bytes.max(min_tensor_end);
         }
 
@@ -601,6 +675,64 @@ fn run_argv(argv: &[String]) -> Result<(), ExportError> {
     Ok(())
 }
 
+fn reject_symlinks_in_dir(dir: &Path) -> Result<(), ExportError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|source| ExportError::Io {
+        path: dir.display().to_string(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(ExportError::Io {
+            path: dir.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "symlinked checkpoint directory is not permitted",
+            ),
+        });
+    }
+    for entry in fs::read_dir(dir).map_err(|source| ExportError::Io {
+        path: dir.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| ExportError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let ft = entry.file_type().map_err(|source| ExportError::Io {
+            path: entry.path().display().to_string(),
+            source,
+        })?;
+        if ft.is_symlink() {
+            return Err(ExportError::Io {
+                path: entry.path().display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "symlinked checkpoint file is not permitted",
+                ),
+            });
+        }
+        if ft.is_dir() {
+            reject_symlinks_in_dir(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_arg_paths(argv: &[String], replacements: &[(&Path, &Path)]) -> Vec<String> {
+    argv.iter()
+        .map(|arg| {
+            for (orig, staged) in replacements {
+                if arg == &orig.display().to_string() {
+                    return staged.display().to_string();
+                }
+            }
+            arg.clone()
+        })
+        .collect()
+}
+
 /// Run the BF16 conversion + quantization steps in `plan` (assuming `fused_safetensors_dir` exists)
 /// and write `artifact-manifest.json`.
 ///
@@ -608,6 +740,8 @@ fn run_argv(argv: &[String]) -> Result<(), ExportError> {
 ///
 /// Returns [`ExportError`] if conversion/quantization fails or manifest writing fails.
 pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, ExportError> {
+    reject_symlinks_in_dir(&plan.adapter_dir)?;
+    reject_symlinks_in_dir(&plan.fused_safetensors_dir)?;
     if let Some(parent) = plan.bf16_gguf.parent() {
         fs::create_dir_all(parent).map_err(|source| ExportError::Io {
             path: parent.display().to_string(),
@@ -620,20 +754,46 @@ pub fn execute_quantize_plan(plan: &ExportPlan) -> Result<ArtifactManifest, Expo
             source,
         })?;
     }
-    for out_file in [&plan.bf16_gguf, &plan.quant_gguf] {
-        if let Err(source) = fs::remove_file(out_file)
-            && source.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(ExportError::Io {
-                path: out_file.display().to_string(),
-                source,
-            });
-        }
+    let stage_token = Uuid::new_v4();
+    let staged_bf16 = plan
+        .bf16_gguf
+        .with_file_name(format!(".staged-{stage_token}-bf16.gguf"));
+    let staged_quant = plan
+        .quant_gguf
+        .with_file_name(format!(".staged-{stage_token}-quant.gguf"));
+    let cleanup_staged = || {
+        let _ = fs::remove_file(&staged_bf16);
+        let _ = fs::remove_file(&staged_quant);
+    };
+    let replacements = [
+        (plan.bf16_gguf.as_path(), staged_bf16.as_path()),
+        (plan.quant_gguf.as_path(), staged_quant.as_path()),
+    ];
+    let staged_convert = rewrite_arg_paths(&plan.convert_cmd, &replacements);
+    let staged_quantize = rewrite_arg_paths(&plan.quantize_cmd, &replacements);
+
+    if let Err(err) = run_argv(&staged_convert)
+        .and_then(|()| verify_gguf_header(&staged_bf16).map(|_| ()))
+        .and_then(|()| run_argv(&staged_quantize))
+        .and_then(|()| verify_gguf_header(&staged_quant).map(|_| ()))
+    {
+        cleanup_staged();
+        return Err(err);
     }
-    run_argv(&plan.convert_cmd)?;
-    run_argv(&plan.quantize_cmd)?;
-    let _ = verify_gguf_header(&plan.bf16_gguf)?;
-    let _ = verify_gguf_header(&plan.quant_gguf)?;
+    if let Err(source) = fs::rename(&staged_bf16, &plan.bf16_gguf) {
+        cleanup_staged();
+        return Err(ExportError::Io {
+            path: plan.bf16_gguf.display().to_string(),
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&staged_quant, &plan.quant_gguf) {
+        cleanup_staged();
+        return Err(ExportError::Io {
+            path: plan.quant_gguf.display().to_string(),
+            source,
+        });
+    }
 
     let adapter_hashes = hash_directory(&plan.adapter_dir).map_err(|source| ExportError::Io {
         path: plan.adapter_dir.display().to_string(),
@@ -787,9 +947,10 @@ pub fn promote_verified_if_go(
             source,
         })?;
         let old: PromotedSlot = serde_json::from_str(&raw)?;
+        let old_was_canonical = old.active_gguf == canonical_candidate;
         let old_active = fs::canonicalize(&old.active_gguf).unwrap_or(old.active_gguf);
         if old_active == canonical_candidate {
-            if old.active_sha256 == active_sha256 {
+            if old_was_canonical && old.active_sha256 == active_sha256 {
                 return Ok(PromotedSlot {
                     active_gguf: canonical_candidate,
                     active_sha256,

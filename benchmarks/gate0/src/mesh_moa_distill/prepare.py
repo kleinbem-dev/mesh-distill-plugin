@@ -13,23 +13,25 @@ from .grade import grade_task, load_tasks
 from .schema import normalize_prompt, parse_strict_json, strip_thinking
 
 
-def _canonicalize_verified_exec(task: dict[str, Any], raw_text: str) -> tuple[str, dict[str, Any]]:
-    """Grade raw_text; if exec logic passed (reasoning==60, schema_exact) behind fences, strip fences."""
+def _canonicalize_verified_exec(
+    task: dict[str, Any], raw_text: str
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Grade raw_text; return (canonical_or_clean_text, effective_grade, original_grade)."""
     cleaned = strip_thinking(raw_text)
-    graded = grade_task(task, cleaned)
+    orig_graded = grade_task(task, cleaned)
     if (
-        graded["strict_pass"]
+        orig_graded["strict_pass"]
         or task.get("task_type") != "exec"
-        or graded.get("grounding_violation")
-        or graded.get("reasoning_score") != 60
-        or not graded.get("checks", {}).get("schema_exact")
+        or orig_graded.get("grounding_violation")
+        or orig_graded.get("reasoning_score") != 60
+        or not orig_graded.get("checks", {}).get("schema_exact")
     ):
-        return cleaned, graded
+        return cleaned, orig_graded, orig_graded
     parsed, _, _ = parse_strict_json(cleaned)
     if parsed is None:
-        return cleaned, graded
+        return cleaned, orig_graded, orig_graded
     canonical = json.dumps(parsed, ensure_ascii=False)
-    return canonical, grade_task(task, canonical)
+    return canonical, grade_task(task, canonical), orig_graded
 
 
 def _as_list(value: object) -> list[Any] | None:
@@ -154,19 +156,17 @@ def prepare_dataset(
                         stats["skipped_unknown_task"] += 1
                         continue
                     if recover_verified_drafts:
-                        cand_text, cand_graded = _canonicalize_verified_exec(
+                        cand_text, cand_graded, orig_final_graded = _canonicalize_verified_exec(
                             matched_task, final_content
                         )
                         if cand_text != final_content and cand_graded["score"] >= min_score:
                             final_content = cand_text
                             selected_source = "final_canonicalized"
                             graded = cand_graded
-                        elif cand_text == final_content:
-                            graded = cand_graded
                         else:
-                            graded = grade_task(matched_task, final_content)
+                            graded = orig_final_graded
                         if graded["score"] < min_score or graded.get("grounding_violation"):
-                            best_draft_hit: tuple[int, str, str] | None = None
+                            best_draft_hit: tuple[int, str, str, dict[str, Any]] | None = None
                             for raw_draft in drafts:
                                 if not isinstance(raw_draft, dict):
                                     continue
@@ -174,7 +174,9 @@ def prepare_dataset(
                                 d_raw = str(draft_d.get("text") or "")
                                 if not d_raw.strip():
                                     continue
-                                d_clean, d_grade = _canonicalize_verified_exec(matched_task, d_raw)
+                                d_clean, d_grade, _ = _canonicalize_verified_exec(
+                                    matched_task, d_raw
+                                )
                                 if (
                                     d_grade["score"] >= min_score
                                     and not d_grade.get("grounding_violation")
@@ -187,10 +189,11 @@ def prepare_dataset(
                                         int(d_grade["score"]),
                                         d_clean,
                                         str(draft_d.get("model") or "draft"),
+                                        d_grade,
                                     )
                             if best_draft_hit is not None:
                                 final_content = best_draft_hit[1]
-                                graded = grade_task(matched_task, final_content)
+                                graded = best_draft_hit[3]
                                 selected_source = f"verified_draft:{best_draft_hit[2]}"
                     else:
                         graded = grade_task(matched_task, final_content)
@@ -229,12 +232,9 @@ def prepare_dataset(
                         draft_text = strip_thinking(str(draft_d.get("text") or ""))
                         if not draft_text or draft_text == final_content:
                             continue
-                        if (
-                            _canonicalize_verified_exec(matched_task, draft_text)[0]
-                            == final_content
-                        ):
+                        cand_rej, _, dg = _canonicalize_verified_exec(matched_task, draft_text)
+                        if cand_rej == final_content:
                             continue
-                        dg = grade_task(matched_task, draft_text)
                         d_score = int(dg["score"])
                         # Prefer the highest-scoring failing draft (valid JSON, wrong logic)
                         # so DPO focuses gradient on reasoning bugs rather than syntax noise.

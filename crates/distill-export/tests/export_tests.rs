@@ -128,4 +128,47 @@ fn promote_blocks_no_go_truncated_and_digest_mismatch_and_supports_atomic_rollba
 
     let rolled_back = rollback_promotion(&slot_dir).unwrap();
     assert_eq!(rolled_back.active_gguf, canonical_v1);
+
+    // Truncated 2-element F32 tensor (needs 8 bytes, only 4 bytes written) must be rejected.
+    let truncated_payload = dir.path().join("truncated_tensor.gguf");
+    let mut trunc_bytes = Vec::new();
+    trunc_bytes.extend_from_slice(b"GGUF");
+    trunc_bytes.extend_from_slice(&3_u32.to_le_bytes());
+    trunc_bytes.extend_from_slice(&1_u64.to_le_bytes());
+    trunc_bytes.extend_from_slice(&0_u64.to_le_bytes());
+    trunc_bytes.extend_from_slice(&1_u64.to_le_bytes());
+    trunc_bytes.extend_from_slice(b"w");
+    trunc_bytes.extend_from_slice(&1_u32.to_le_bytes());
+    trunc_bytes.extend_from_slice(&2_u64.to_le_bytes()); // 2 F32 elements = 8 bytes required
+    trunc_bytes.extend_from_slice(&0_u32.to_le_bytes());
+    trunc_bytes.extend_from_slice(&0_u64.to_le_bytes());
+    while !trunc_bytes.len().is_multiple_of(32) {
+        trunc_bytes.push(0);
+    }
+    trunc_bytes.extend_from_slice(&1.0_f32.to_le_bytes()); // only 4 bytes!
+    fs::write(&truncated_payload, &trunc_bytes).unwrap();
+    assert!(matches!(
+        verify_gguf_header(&truncated_payload),
+        Err(ExportError::InvalidGguf { .. })
+    ));
+
+    // Retired GGML type ID 4 and unaligned rel_offset=4 must both be rejected.
+    let retired_type = dir.path().join("retired_type.gguf");
+    let mut ret_bytes = Vec::new();
+    ret_bytes.extend_from_slice(b"GGUF");
+    ret_bytes.extend_from_slice(&3_u32.to_le_bytes());
+    ret_bytes.extend_from_slice(&1_u64.to_le_bytes());
+    ret_bytes.extend_from_slice(&0_u64.to_le_bytes());
+    ret_bytes.extend_from_slice(&1_u64.to_le_bytes());
+    ret_bytes.extend_from_slice(b"w");
+    ret_bytes.extend_from_slice(&1_u32.to_le_bytes());
+    ret_bytes.extend_from_slice(&32_u64.to_le_bytes());
+    ret_bytes.extend_from_slice(&4_u32.to_le_bytes()); // retired type 4
+    ret_bytes.extend_from_slice(&0_u64.to_le_bytes());
+    ret_bytes.resize(128, 0);
+    fs::write(&retired_type, &ret_bytes).unwrap();
+    assert!(matches!(
+        verify_gguf_header(&retired_type),
+        Err(ExportError::InvalidGguf { .. })
+    ));
 }

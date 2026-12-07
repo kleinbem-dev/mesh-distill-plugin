@@ -69,6 +69,8 @@ pub struct GradeEndpointOptions<'a> {
     pub base_url: &'a str,
     /// Model identifier sent in completion requests.
     pub model: &'a str,
+    /// Optional local GGUF path served by the endpoint (hashed into `EvalReport::model_sha256`).
+    pub model_gguf: Option<&'a Path>,
     /// Path to benchmark task JSONL suite.
     pub tasks_path: &'a Path,
     /// Splits to include (`&[]` evaluates all splits).
@@ -81,11 +83,35 @@ pub struct GradeEndpointOptions<'a> {
     pub api_key: Option<&'a str>,
 }
 
-fn is_loopback_http(url: &str) -> bool {
-    !url.contains('@')
-        && (url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost")
-            || url.starts_with("http://[::1]"))
+/// Check whether `url` is an `http://` URL pointing strictly to a loopback host (`localhost`, `127.0.0.1`, `[::1]`).
+#[must_use]
+pub fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        if after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            "[::1]"
+        } else {
+            return false;
+        }
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
 fn validate_http_url(url: &str, has_api_key: bool) -> Result<String, EvalClientError> {
@@ -183,10 +209,16 @@ pub fn evaluate_endpoint(opts: &GradeEndpointOptions<'_>) -> Result<EvalReport, 
         results.push(graded);
     }
 
-    let model_sha256 = Path::new(opts.model)
-        .is_file()
-        .then(|| distill_core::sha256_file(Path::new(opts.model)).ok())
-        .flatten();
+    let model_sha256 =
+        match opts.model_gguf {
+            Some(gguf_path) => Some(distill_core::sha256_file(gguf_path).map_err(|source| {
+                EvalClientError::Io {
+                    path: gguf_path.display().to_string(),
+                    source,
+                }
+            })?),
+            None => None,
+        };
     let summary = summarize_results(&results);
     Ok(EvalReport {
         model: reported_model.unwrap_or_else(|| opts.model.to_string()),

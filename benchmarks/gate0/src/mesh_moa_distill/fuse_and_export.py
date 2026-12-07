@@ -92,6 +92,16 @@ def build_export_plan(
     }
 
 
+def _reject_symlinked_inputs(root: Path) -> None:
+    if not root.exists():
+        return
+    if root.is_symlink():
+        raise ValueError(f"refusing symlinked checkpoint directory: {root}")
+    for item in root.rglob("*"):
+        if item.is_symlink():
+            raise ValueError(f"refusing symlinked checkpoint input: {item}")
+
+
 def fuse_lora_to_safetensors(
     *,
     base_model: str,
@@ -103,6 +113,7 @@ def fuse_lora_to_safetensors(
     from peft import PeftModel  # pyright: ignore[reportMissingImports]
     from transformers import AutoModelForCausalLM, AutoTokenizer  # pyright: ignore[reportMissingImports]
 
+    _reject_symlinked_inputs(adapter_dir)
     dtype = (
         torch.bfloat16
         if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
@@ -118,6 +129,11 @@ def fuse_lora_to_safetensors(
     peft_model = PeftModel.from_pretrained(base, str(adapter_dir))
     merged = peft_model.merge_and_unload()
 
+    if fused_dir.exists() or fused_dir.is_symlink():
+        if fused_dir.is_dir() and not fused_dir.is_symlink():
+            shutil.rmtree(fused_dir)
+        else:
+            fused_dir.unlink()
     fused_dir.mkdir(parents=True, exist_ok=True)
     merged.save_pretrained(str(fused_dir), safe_serialization=True, max_shard_size="16GB")
     tokenizer.save_pretrained(str(fused_dir))
@@ -126,14 +142,19 @@ def fuse_lora_to_safetensors(
     # quantize the shared embedding to Q4_K instead of Q6_K for output.weight; materialize it
     # to preserve exact tensor parity with base Qwen3 checkpoints.
     single_shard = fused_dir / "model.safetensors"
+    if single_shard.is_file():
+        (fused_dir / "model.safetensors.index.json").unlink(missing_ok=True)
     if single_shard.is_file() and getattr(merged.config, "tie_word_embeddings", False):
+        from safetensors import safe_open  # pyright: ignore[reportMissingImports]
         from safetensors.torch import (  # pyright: ignore[reportMissingImports]
             load_file,
             save_file,
         )
 
-        tensors = {k: v.clone() for k, v in load_file(str(single_shard)).items()}
-        if "model.embed_tokens.weight" in tensors and "lm_head.weight" not in tensors:
+        with safe_open(str(single_shard), framework="pt", device="cpu") as sf:
+            existing_keys = set(sf.keys())
+        if "model.embed_tokens.weight" in existing_keys and "lm_head.weight" not in existing_keys:
+            tensors = load_file(str(single_shard))
             tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"].clone()
             tmp_shard = fused_dir / ".model.safetensors.tmp"
             save_file(tensors, str(tmp_shard), metadata={"format": "pt"})

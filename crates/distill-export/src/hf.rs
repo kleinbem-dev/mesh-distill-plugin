@@ -604,17 +604,56 @@ fn load_eval_report(path: &Path) -> Result<EvalReport, ExportError> {
 }
 
 fn is_loopback_http_url(url: &str) -> bool {
-    !url.contains('@')
-        && (url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost")
-            || url.starts_with("http://[::1]"))
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        if after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            "[::1]"
+        } else {
+            return false;
+        }
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn is_filesystem_model_path(model: &str) -> bool {
+    if model.starts_with("local-gguf/") {
+        return false;
+    }
+    if model.contains('\\')
+        || model.contains(':')
+        || model.starts_with('/')
+        || model.starts_with("./")
+        || model.starts_with("../")
+        || model.starts_with('~')
+    {
+        return true;
+    }
+    std::path::Path::new(model)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        && model.contains('/')
 }
 
 fn write_sanitized_eval_report(report: &EvalReport, dest: &Path) -> Result<(), ExportError> {
     let mut clean = report.clone();
-    if (clean.model.contains('/') || clean.model.contains('\\'))
-        && !clean.model.starts_with("local-gguf/")
-    {
+    if is_filesystem_model_path(&clean.model) {
         clean.model = basename_str_cross_os(&clean.model).to_string();
     }
     clean.tasks_file = clean
@@ -715,6 +754,12 @@ fn copy_safe_adapter_files(spec: &ModelStageSpec) -> Result<Vec<&'static str>, E
         && ad_src.is_dir()
     {
         let ad_dst = spec.out_dir.join("adapter");
+        if ad_dst.exists() {
+            fs::remove_dir_all(&ad_dst).map_err(|source| ExportError::Io {
+                path: ad_dst.display().to_string(),
+                source,
+            })?;
+        }
         fs::create_dir_all(&ad_dst).map_err(|source| ExportError::Io {
             path: ad_dst.display().to_string(),
             source,

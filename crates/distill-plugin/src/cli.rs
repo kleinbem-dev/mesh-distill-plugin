@@ -125,6 +125,9 @@ pub enum Command {
         /// Model name sent in `/chat/completions` requests.
         #[arg(long)]
         model: String,
+        /// Optional local GGUF file served by the endpoint (records `model_sha256` for verified promotion).
+        #[arg(long)]
+        model_gguf: Option<PathBuf>,
         /// Benchmark task JSONL path.
         #[arg(long, default_value = "benchmarks/gate0/prompts/fleet_sql_tasks.jsonl")]
         tasks: PathBuf,
@@ -196,6 +199,9 @@ pub enum Command {
         /// Directory holding `active.json` promotion state.
         #[arg(long, default_value = ".mesh-distill/promoted")]
         slot_dir: PathBuf,
+        /// Allow promoting when `tuned_report` does not carry a `model_sha256` digest.
+        #[arg(long)]
+        allow_unverified_digest: bool,
     },
 
     /// Atomically roll back `slot_dir/active.json` to the previous verified GGUF.

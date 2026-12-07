@@ -211,8 +211,22 @@ async fn supervisor_preempts_worker_on_inference_start_and_blocks_until_ended() 
 #[tokio::test]
 async fn finished_worker_is_marked_succeeded_not_preempted_when_inference_arrives() {
     let dir = tempdir().unwrap();
+    let ready_path = dir.path().join("fast_worker.ready");
+    let lock_path = dir.path().join("fast_worker.lock");
     let fast_worker = dir.path().join("fast_worker.py");
-    fs::write(&fast_worker, "import sys\nsys.stdin.readline()\n").unwrap();
+    fs::write(
+        &fast_worker,
+        format!(
+            "import fcntl, pathlib, sys\n\
+             lock_fh = open({:?}, 'w', encoding='utf-8')\n\
+             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)\n\
+             sys.stdin.readline()\n\
+             pathlib.Path({:?}).write_text('ready', encoding='utf-8')\n",
+            lock_path.display().to_string(),
+            ready_path.display().to_string(),
+        ),
+    )
+    .unwrap();
 
     let store = JobStore::open(dir.path().join("jobs")).unwrap();
     let sup = TrainerSupervisor::new(
@@ -229,7 +243,26 @@ async fn finished_worker_is_marked_succeeded_not_preempted_when_inference_arrive
         ))
         .unwrap();
     sup.start_job(&planned.id).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let _ = wait_for_pid_file(&ready_path).await;
+    // Kernel releases `LOCK_EX` in `do_exit()` only after the worker process has exited.
+    let mut exited = false;
+    for _ in 0..50 {
+        let unlocked = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, sys\nf = open(sys.argv[1], 'w')\nfcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+                &lock_path.display().to_string(),
+            ])
+            .status()
+            .expect("probe worker flock release")
+            .success();
+        if unlocked {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(exited, "fast_worker must exit and release kernel flock");
 
     let start_batch = proto::InferenceObservationBatch {
         host_generation: 1,
@@ -254,4 +287,20 @@ async fn finished_worker_is_marked_succeeded_not_preempted_when_inference_arrive
     let final_rec = store.load(&planned.id).unwrap();
     assert_eq!(final_rec.phase, JobPhase::Succeeded);
     assert_eq!(final_rec.preempt_count, 0);
+
+    assert!(mesh_distill::eval_client::is_loopback_http(
+        "http://localhost:9338/v1"
+    ));
+    assert!(mesh_distill::eval_client::is_loopback_http(
+        "http://127.0.0.1:9338/v1"
+    ));
+    assert!(mesh_distill::eval_client::is_loopback_http(
+        "http://[::1]:9338/v1"
+    ));
+    assert!(!mesh_distill::eval_client::is_loopback_http(
+        "http://localhost.example.com/v1"
+    ));
+    assert!(!mesh_distill::eval_client::is_loopback_http(
+        "http://127.0.0.1.example.com/v1"
+    ));
 }

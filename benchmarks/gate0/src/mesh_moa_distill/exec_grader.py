@@ -96,8 +96,10 @@ ALLOWED_IMPORTS = {
     "fractions","functools","heapq","ipaddress","itertools",
     "json","math","re","statistics","string","typing",
 }
-for _pre in tuple(ALLOWED_IMPORTS) + ("collections.abc",):
+_INTERNAL_IMPORTS = ALLOWED_IMPORTS | {"_strptime"}
+for _pre in tuple(_INTERNAL_IMPORTS) + ("collections.abc",):
     __import__(_pre)
+__import__("datetime").datetime.strptime("2026-01-01", "%Y-%m-%d")
 
 _result_fd = os.dup(1)
 os.dup2(2, 1)
@@ -121,7 +123,7 @@ FORBIDDEN_NAMES = {
 
 _orig_import = builtins.__import__
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level != 0 or name.split(".")[0] not in ALLOWED_IMPORTS:
+    if level != 0 or name.split(".")[0] not in _INTERNAL_IMPORTS:
         raise ImportError(f"forbidden import: {name}")
     return _orig_import(name, globals, locals, fromlist, level)
 
@@ -150,7 +152,7 @@ def _audit(event, args):
     if event == "open":
         raise RuntimeError("sandbox blocked file open")
     if event == "import":
-        if args and isinstance(args[0], str) and args[0].split(".")[0] in ALLOWED_IMPORTS:
+        if args and isinstance(args[0], str) and args[0].split(".")[0] in _INTERNAL_IMPORTS:
             return
         raise RuntimeError(f"sandbox blocked import: {args}")
     if event.startswith(_BLOCKED_EVENTS):
@@ -296,12 +298,16 @@ def _contains_forbidden_jq_ident(expr: str) -> bool:
     i = 0
     n = len(expr)
     in_string = False
+    interp_depths: list[int] = []
     word_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
     block_prev = word_chars | {".", '"', "'"}
     while i < n:
         ch = expr[i]
         if in_string:
             if ch == "\\":
+                if i + 1 < n and expr[i + 1] == "(":
+                    interp_depths.append(1)
+                    in_string = False
                 i = min(n, i + 2)
                 continue
             if ch == '"':
@@ -312,6 +318,16 @@ def _contains_forbidden_jq_ident(expr: str) -> bool:
             in_string = True
             i += 1
             continue
+        if interp_depths:
+            if ch == "(":
+                interp_depths[-1] += 1
+            elif ch == ")":
+                interp_depths[-1] -= 1
+                if interp_depths[-1] == 0:
+                    interp_depths.pop()
+                    in_string = True
+                    i += 1
+                    continue
         if not (i > 0 and expr[i - 1] in block_prev):
             for tok in _JQ_FORBIDDEN_TOKENS:
                 if expr.startswith(tok, i):
@@ -388,7 +404,7 @@ def _check_python_safety(code: str) -> tuple[bool, str | None, bool]:
     return True, None, False
 
 
-def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], str | None]:
+def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], str | None, bool]:
     payload = json.dumps({"code": code, "cases": inputs})
     try:
         with tempfile.TemporaryDirectory() as sandbox_cwd:
@@ -403,65 +419,72 @@ def _run_python_cases(code: str, inputs: list[Any]) -> tuple[bool, list[Any], st
                 check=False,
             )
     except subprocess.TimeoutExpired:
-        return False, [], "python execution timed out"
+        return False, [], "python execution timed out", False
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip().splitlines()[-1:]
         return (
             False,
             [],
             f"python runner failed: {err[0] if err else 'exit ' + str(proc.returncode)}",
+            False,
         )
     try:
         resp = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return False, [], "python runner produced non-JSON output"
+        return False, [], "python runner produced non-JSON output", False
     if not resp.get("ok"):
-        return False, [], str(resp.get("error") or "python execution failed")
+        return (
+            False,
+            [],
+            str(resp.get("error") or "python execution failed"),
+            bool(resp.get("violation")),
+        )
     outputs = resp.get("outputs")
     if not isinstance(outputs, list) or len(outputs) != len(inputs):
         return (
             False,
             [],
             f"python runner returned {len(outputs) if isinstance(outputs, list) else 0} outputs, expected {len(inputs)}",
+            False,
         )
-    return True, cast(list[Any], outputs), None
+    return True, cast(list[Any], outputs), None, False
 
 
 def _eval_cases(
     kind: str, solution: str, cases: list[dict[str, Any]]
-) -> tuple[bool, bool, str | None]:
-    """Return (ran_without_error, all_matched, first_error_reason)."""
+) -> tuple[bool, bool, str | None, bool]:
+    """Return (ran_without_error, all_matched, first_error_reason, is_violation)."""
     if not cases:
-        return True, True, None
+        return True, True, None, False
 
     if kind == "jq":
         for idx, case in enumerate(cases):
             ok, actual, err = _run_jq_case(solution, case["input"])
             if not ok:
-                return False, False, err
+                return False, False, err, False
             if not canonical_equal(actual, case["expected"]):
-                return True, False, f"jq case {idx} mismatch: got {actual!r}"
-        return True, True, None
+                return True, False, f"jq case {idx} mismatch: got {actual!r}", False
+        return True, True, None, False
 
     if kind == "sql":
         for idx, case in enumerate(cases):
             ok, actual, err = _run_sql_case(case["setup_sql"], solution)
             if not ok:
-                return False, False, err
+                return False, False, err, False
             if not canonical_equal(actual, case["expected"]):
-                return True, False, f"sql case {idx} mismatch: got {actual!r}"
-        return True, True, None
+                return True, False, f"sql case {idx} mismatch: got {actual!r}", False
+        return True, True, None, False
 
     if kind == "python":
-        ok, outputs, err = _run_python_cases(solution, [c["input"] for c in cases])
+        ok, outputs, err, is_viol = _run_python_cases(solution, [c["input"] for c in cases])
         if not ok:
-            return False, False, err
+            return False, False, err, is_viol
         for idx, (actual, case) in enumerate(zip(outputs, cases, strict=True)):
             if not canonical_equal(actual, case["expected"]):
-                return True, False, f"python case {idx} mismatch: got {actual!r}"
-        return True, True, None
+                return True, False, f"python case {idx} mismatch: got {actual!r}", False
+        return True, True, None, False
 
-    return False, False, f"unsupported exec_kind: {kind!r}"
+    return False, False, f"unsupported exec_kind: {kind!r}", False
 
 
 def grade_exec_response(task: dict[str, Any], raw_output: str) -> dict[str, Any]:
@@ -546,22 +569,24 @@ def grade_exec_response(task: dict[str, Any], raw_output: str) -> dict[str, Any]
                 grounding_violation = is_violation
                 reasons.append(safety_err)
             else:
-                pub_ran, pub_ok, pub_err = _eval_cases(
+                pub_ran, pub_ok, pub_err, pub_viol = _eval_cases(
                     expected_kind,
                     solution,
-                    cast(list[dict[str, Any]], task.get("public_cases", [])),
+                    pub_cases,
                 )
+                grounding_violation = grounding_violation or pub_viol
                 checks["safe_and_valid"] = pub_ran
                 checks["public_pass"] = pub_ran and pub_ok
                 if pub_err:
                     reasons.append(f"public: {pub_err}")
 
                 if pub_ran:
-                    hid_ran, hid_ok, hid_err = _eval_cases(
+                    hid_ran, hid_ok, hid_err, hid_viol = _eval_cases(
                         expected_kind,
                         solution,
-                        cast(list[dict[str, Any]], task.get("hidden_cases", [])),
+                        hid_cases,
                     )
+                    grounding_violation = grounding_violation or hid_viol
                     checks["hidden_pass"] = hid_ran and hid_ok
                     if hid_err:
                         reasons.append(f"hidden: {hid_err}")

@@ -514,13 +514,16 @@ impl JobStore {
                 to: next,
             });
         }
+        if !next.is_terminal() {
+            record.spec.validate()?;
+        }
         if next == JobPhase::Preempted && record.phase != JobPhase::Preempted {
             record.preempt_count = record.preempt_count.saturating_add(1);
         }
         record.phase = next;
         record.updated_at_unix_secs = now_unix_secs();
         record.last_detail = detail;
-        self.save_atomic(&record)?;
+        self.write_record_atomic(&record)?;
         Ok(record)
     }
 
@@ -531,6 +534,10 @@ impl JobStore {
     /// Returns [`JobError`] if validation, serialization, sync, or rename fails.
     pub fn save_atomic(&self, record: &JobRecord) -> Result<(), JobError> {
         record.spec.validate()?;
+        self.write_record_atomic(record)
+    }
+
+    fn write_record_atomic(&self, record: &JobRecord) -> Result<(), JobError> {
         let dest = self.record_path(&record.id);
         let tmp = self
             .root

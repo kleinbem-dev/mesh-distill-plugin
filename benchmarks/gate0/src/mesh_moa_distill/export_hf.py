@@ -188,6 +188,11 @@ All prompts are synthetic public benchmark tasks; no private user traffic or cre
 
 def _copy_safe_adapter_files(adapter_dir: Path, dest_dir: Path) -> list[str]:
     """Copy SafeTensors + JSON/Jinja adapter artifacts only (skips pickle .bin and ref/)."""
+    if dest_dir.exists() or dest_dir.is_symlink():
+        if dest_dir.is_dir() and not dest_dir.is_symlink():
+            shutil.rmtree(dest_dir)
+        else:
+            dest_dir.unlink()
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for name in SAFE_ADAPTER_FILES:
@@ -198,13 +203,34 @@ def _copy_safe_adapter_files(adapter_dir: Path, dest_dir: Path) -> list[str]:
     return copied
 
 
+def _is_filesystem_model_path(model: str) -> bool:
+    if model.startswith(("local-gguf/",)):
+        return False
+    if "\\" in model or ":" in model or model.startswith(("/", "./", "../", "~")):
+        return True
+    return model.endswith(".gguf") and "/" in model
+
+
 def _sanitize_eval_report_obj(rep: dict[str, Any]) -> dict[str, Any]:
     clean = dict(rep)
+    model_val = clean.get("model")
+    if isinstance(model_val, str) and _is_filesystem_model_path(model_val):
+        clean["model"] = _basename(model_val)
     if clean.get("tasks_file") is not None:
         clean["tasks_file"] = _basename(clean["tasks_file"])
     url = str(clean.get("base_url") or "")
     if url and (
-        "@" in url or not url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+        "@" in url
+        or not url.startswith(
+            (
+                "http://127.0.0.1/",
+                "http://127.0.0.1:",
+                "http://localhost/",
+                "http://localhost:",
+                "http://[::1]/",
+                "http://[::1]:",
+            )
+        )
     ):
         clean["base_url"] = "http://127.0.0.1/v1"
     return clean

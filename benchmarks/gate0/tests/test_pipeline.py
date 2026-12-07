@@ -1066,6 +1066,47 @@ class ExecutionVerifiedV2Tests(unittest.TestCase):
         )
         self.assertFalse(forged["strict_pass"])
 
+        strptime_ok = exec_grader.grade_exec_response(
+            py_task,
+            json.dumps(
+                {
+                    "kind": "python",
+                    "plan": "p",
+                    "solution": "from datetime import datetime\ndef solve(x):\n    return datetime.strptime('2026-01-01', '%Y-%m-%d').year - 2026 + x * 2",
+                }
+            ),
+        )
+        self.assertTrue(strptime_ok["strict_pass"], strptime_ok["reasons"])
+
+        audit_viol = exec_grader.grade_exec_response(
+            py_task,
+            json.dumps(
+                {
+                    "kind": "python",
+                    "plan": "p",
+                    "solution": "import collections\ndef solve(x):\n    return collections._sys.modules['os'].listdir('.')",
+                }
+            ),
+        )
+        self.assertFalse(audit_viol["strict_pass"])
+        self.assertTrue(audit_viol["grounding_violation"])
+
+        jq_interp = exec_grader.grade_exec_response(
+            {
+                "id": "jq-interp",
+                "split": "eval",
+                "task_type": "exec",
+                "exec_kind": "jq",
+                "schema_mode": "plan_first",
+                "prompt": "Read env",
+                "public_cases": [{"input": {"env": "ok"}, "expected": "ok"}],
+                "hidden_cases": [],
+            },
+            json.dumps({"kind": "jq", "plan": "p", "solution": '("\\(env)" | empty), .env'}),
+        )
+        self.assertFalse(jq_interp["strict_pass"])
+        self.assertTrue(jq_interp["grounding_violation"])
+
         multi_sql = exec_grader.grade_exec_response(
             sql_task,
             json.dumps({"kind": "sql", "plan": "p", "solution": "SELECT 1; SELECT 2"}),

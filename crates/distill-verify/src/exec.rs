@@ -37,8 +37,10 @@ ALLOWED_IMPORTS = {
     "fractions","functools","heapq","ipaddress","itertools",
     "json","math","re","statistics","string","typing",
 }
-for _pre in tuple(ALLOWED_IMPORTS) + ("collections.abc",):
+_INTERNAL_IMPORTS = ALLOWED_IMPORTS | {"_strptime"}
+for _pre in tuple(_INTERNAL_IMPORTS) + ("collections.abc",):
     __import__(_pre)
+__import__("datetime").datetime.strptime("2026-01-01", "%Y-%m-%d")
 
 _result_fd = os.dup(1)
 os.dup2(2, 1)
@@ -101,7 +103,7 @@ if not has_solve:
 
 _orig_import = builtins.__import__
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level != 0 or name.split(".")[0] not in ALLOWED_IMPORTS:
+    if level != 0 or name.split(".")[0] not in _INTERNAL_IMPORTS:
         raise ImportError(f"forbidden import: {name}")
     return _orig_import(name, globals, locals, fromlist, level)
 
@@ -124,7 +126,7 @@ def _audit(event, args):
     if event == "open":
         raise RuntimeError("sandbox blocked file open")
     if event == "import":
-        if args and isinstance(args[0], str) and args[0].split(".")[0] in ALLOWED_IMPORTS:
+        if args and isinstance(args[0], str) and args[0].split(".")[0] in _INTERNAL_IMPORTS:
             return
         raise RuntimeError(f"sandbox blocked import: {args}")
     if event.startswith(_BLOCKED_EVENTS):
@@ -266,9 +268,14 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
     let bytes = expr.as_bytes();
     let mut i = 0;
     let mut in_string = false;
+    let mut interp_depths: Vec<u32> = Vec::new();
     while i < bytes.len() {
         if in_string {
             if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    interp_depths.push(1);
+                    in_string = false;
+                }
                 i = (i + 2).min(bytes.len());
                 continue;
             }
@@ -282,6 +289,19 @@ fn contains_forbidden_jq_ident(expr: &str) -> bool {
             in_string = true;
             i += 1;
             continue;
+        }
+        if let Some(depth) = interp_depths.last_mut() {
+            if bytes[i] == b'(' {
+                *depth += 1;
+            } else if bytes[i] == b')' {
+                *depth -= 1;
+                if *depth == 0 {
+                    interp_depths.pop();
+                    in_string = true;
+                    i += 1;
+                    continue;
+                }
+            }
         }
         let prev_blocks = i > 0
             && matches!(
