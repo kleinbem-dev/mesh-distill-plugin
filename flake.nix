@@ -40,6 +40,8 @@
             just
             curl
             jq
+            python3
+            ruff
           ];
         };
 
