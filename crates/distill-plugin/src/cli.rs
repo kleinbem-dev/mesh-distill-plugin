@@ -227,7 +227,7 @@ pub enum StageHfCmd {
         /// Source GitHub repository URL.
         #[arg(
             long,
-            default_value = "https://github.com/kleinbem-dev/mesh-distill-plugin"
+            default_value = "https://github.com/kleinbem/mesh-distill-plugin"
         )]
         source_repo_url: String,
         /// Optional evaluation split summary blurb.
@@ -284,7 +284,7 @@ pub enum StageHfCmd {
         /// Source GitHub repository URL.
         #[arg(
             long,
-            default_value = "https://github.com/kleinbem-dev/mesh-distill-plugin"
+            default_value = "https://github.com/kleinbem/mesh-distill-plugin"
         )]
         source_repo_url: String,
     },
